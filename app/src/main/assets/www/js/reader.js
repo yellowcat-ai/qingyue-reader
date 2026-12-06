@@ -2,12 +2,12 @@
  * reader.js — 阅读器核心：章节渲染、进度记录与恢复、目录跳转、朗读联动
  */
 
-import { db, newId } from './db.js?v=1.58';
-import { settings, saveSettings } from './settings.js?v=1.58';
-import { splitSentences } from './parser.js?v=1.58';
-import { Speaker } from './tts.js?v=1.58';
-import { buildVoices } from './roles.js?v=1.58';
-import { roleBookOf } from './rolebook.js?v=1.58';
+import { db, newId } from './db.js?v=1.59';
+import { settings, saveSettings } from './settings.js?v=1.59';
+import { splitSentences } from './parser.js?v=1.59';
+import { Speaker } from './tts.js?v=1.59';
+import { buildVoices } from './roles.js?v=1.59';
+import { roleBookOf } from './rolebook.js?v=1.59';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -321,12 +321,24 @@ export const reader = {
       this._diagPush('重读目录补全到 ' + this.titles.length + ' 章');
       return need;
     }
-    // 目录读不全，但目标章正文可能读得到：直读一次确认这本书真有这一章
+    // 目录读不全，但目标章正文可能读得到：直读确认这本书真有这一章。
+    // 冷启动时 IndexedDB 往往要 1 秒以上才就绪，旧实现三次连读没有间隔，
+    // 三次全撞在同一个未就绪窗口里必然读空——这就是「第一次进是第 1 章」的发端。
     let ch = null;
-    for (let r = 0; !ch && r < 2; r++) {
+    for (let r = 0; !ch && r < 4; r++) {
+      if (r) await new Promise(res => setTimeout(res, 180 * r));
       try { ch = await db.getChapter(book.id, need); } catch (e) { ch = null; }
     }
     if (ch) {
+      // 目标章确实存在：再重读一次完整目录，优先用真实章名与字数
+      for (let r = 0; r < 3 && this.titles.length <= need; r++) {
+        await new Promise(res => setTimeout(res, 200 * (r + 1)));
+        this.titles = await db.getTitles(book.id);
+      }
+      if (this.titles.length > need) {
+        this._diagPush('重读目录补全到 ' + this.titles.length + ' 章');
+        return need;
+      }
       for (let i = this.titles.length; i <= need; i++) {
         this.titles.push({
           index: i,
@@ -337,8 +349,8 @@ export const reader = {
       this._diagPush('目录缺项，直读目标章补齐到 ' + this.titles.length + ' 章');
       return need;
     }
-    this._diagPush('目标第' + (need + 1) + '章不存在，退回第' + this.titles.length + '章');
-    return Math.max(0, this.titles.length - 1);
+    this._diagPush('目标第' + (need + 1) + '章读不到，且目录只读到 ' + this.titles.length + ' 章');
+    return -1;      // -1 = 无法确认目标章，调用方必须保持原位置不动
   },
 
   async open(book) {
@@ -387,7 +399,15 @@ export const reader = {
     if (idx > this.titles.length - 1) {
       this._diagPush('位置章号 ' + (wantIdx + 1) + ' 超出已读章数 ' + this.titles.length);
       idx = await this._ensureChapterList(book, wantIdx);
-      if (idx !== wantIdx) { rblock = 0; rratio = 0; }   // 目标章真不存在：只能退到最后一章章首
+      if (idx < 0) {
+        // 找不到目标章时，旧实现退回 titles.length-1（目录只读到 1 章时就是第 1 章），
+        // 并且立刻 _setPos 落盘 —— 这一笔就把「读到第 175 章」永久改成「刚开第 1 章」。
+        // 现在什么都不写：库和本地备份保持原样，用户重进一次即可。
+        this._diagPush('定位失败：保持库内位置不动（第' + (wantIdx + 1) + '章）');
+        this.toast('章节数据没读全，请退出重进一次');
+        return false;
+      }
+      if (idx !== wantIdx) { rblock = 0; rratio = 0; }
     }
     // 目录可能刚被补齐，字数累计必须重算（进度百分比依赖它）
     this.charsBefore = [0];
@@ -411,9 +431,20 @@ export const reader = {
       rratio = ns.total > 0 ? Math.min(0.999, rblock / ns.total) : 0;
       this._diagPush('用原生朗读位置：第' + (ns.chapter + 1) + '章 ' + (rblock + 1) + '/' + ns.total);
     } else {
-      // 队列已经停了（App 被杀过）：原生上次落盘的位置也可能比库里的新
+      // 队列已经停了（App 被杀过）：原生上次落盘的位置也可能比库里的新。
+      // 但听书和手动阅读是两条轨道。用户听完书、又手动读了几个小时，
+      // 库里 lastReadAt 早已晚于原生落盘时间，此时原生位置属于「上一轮听书」，
+      // 拿它覆盖阅读进度就是「每次进书都被拽回听书那一章」——真机上实测过。
+      // 只有原生落盘时间不早于上次阅读时间（容许 2 分钟误差）才认为它是用户最后的活动。
       const lp = this.lastNativePos(book.id);
-      if (lp && lp.chapter > idx && lp.chapter < this.titles.length) {
+      const readAt = (book && book.lastReadAt) || 0;
+      const lpFresh = lp && (!lp.ts || !readAt || lp.ts >= readAt - 120000);
+      if (lp && !lpFresh) {
+        this._diagPush('忽略旧听书位置 第' + (lp.chapter + 1) + '章'
+          + '（落盘 ' + new Date(lp.ts || 0).toLocaleString('zh-CN')
+          + ' 早于上次阅读 ' + new Date(readAt).toLocaleString('zh-CN') + '）');
+      }
+      if (lpFresh && lp.chapter > idx && lp.chapter < this.titles.length) {
         idx = lp.chapter;
         rblock = lp.index || 0;
         rratio = lp.total > 0 ? Math.min(0.999, rblock / lp.total) : 0;

@@ -2,14 +2,14 @@
  * app.js — 主控制器：书架、导入、目录、设置、听书面板、路由
  */
 
-import { db, newId, storageInfo } from './db.js?v=1.58';
-import { settings, saveSettings } from './settings.js?v=1.58';
-import { parseFile } from './parser.js?v=1.58';
-import { reader } from './reader.js?v=1.58';
-import { pdfview } from './pdfview.js?v=1.58';
-import { ttsSupported, isNativeApp } from './tts.js?v=1.58';
-import { roleLabel, MALE_POOL, FEMALE_POOL } from './roles.js?v=1.58';
-import { baseOf, pitchOf, slotOf, PITCH_STEPS } from './rolebook.js?v=1.58';
+import { db, newId, storageInfo } from './db.js?v=1.59';
+import { settings, saveSettings } from './settings.js?v=1.59';
+import { parseFile } from './parser.js?v=1.59';
+import { reader } from './reader.js?v=1.59';
+import { pdfview } from './pdfview.js?v=1.59';
+import { ttsSupported, isNativeApp } from './tts.js?v=1.59';
+import { roleLabel, MALE_POOL, FEMALE_POOL } from './roles.js?v=1.59';
+import { baseOf, pitchOf, slotOf, PITCH_STEPS } from './rolebook.js?v=1.59';
 
 const $ = id => document.getElementById(id);
 const GRADS = [
@@ -413,7 +413,11 @@ const app = {
     }
     const r = reader.open(book);
     this.showPage('reader');
-    r.then(ok => { if (ok) reader.toggleChrome(false); });
+    r.then(ok => {
+      if (ok) reader.toggleChrome(false);
+      // 章节数据没读全：回书架，别把人留在一个空的阅读页上（那页会顺手把进度写坏）
+      else { location.hash = '#/'; this.showPage('library'); }
+    });
   },
 
   /**
