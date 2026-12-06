@@ -2,12 +2,12 @@
  * reader.js — 阅读器核心：章节渲染、进度记录与恢复、目录跳转、朗读联动
  */
 
-import { db, newId } from './db.js?v=1.60';
-import { settings, saveSettings } from './settings.js?v=1.60';
-import { splitSentences } from './parser.js?v=1.60';
-import { Speaker } from './tts.js?v=1.60';
-import { buildVoices } from './roles.js?v=1.60';
-import { roleBookOf } from './rolebook.js?v=1.60';
+import { db, newId } from './db.js?v=1.61';
+import { settings, saveSettings } from './settings.js?v=1.61';
+import { splitSentences } from './parser.js?v=1.61';
+import { Speaker } from './tts.js?v=1.61';
+import { buildVoices } from './roles.js?v=1.61';
+import { roleBookOf } from './rolebook.js?v=1.61';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -302,13 +302,20 @@ export const reader = {
     };
     let best = dbPos || lsPos;
     if (lsPos && (!dbPos || ahead(lsPos, dbPos))) best = lsPos;
+    // 两份都读不到时，旧实现直接返回「第 1 章开头」，随后整条打开流程
+    // 就按章首落位并把进度写回库里——读到第 175 章的人一进书就变第 1 章。
+    // 现在返回 null，让调用方去库里复查一次；复查仍为空就保持原位置不动。
+    if (!best) {
+      this._diagPush('库与备份都没有位置记录，交回数据库复查');
+      return null;
+    }
     if (lsPos && dbPos && (lsPos.chapterIndex !== dbPos.chapterIndex
         || Math.abs(lsPos.blockIndex - dbPos.blockIndex) > 2
         || Math.abs(lsPos.ratio - dbPos.ratio) > 0.02)) {
       this._diagPush('两份位置不一致（库 第' + (dbPos.chapterIndex + 1) + '章 b' + dbPos.blockIndex
         + ' / 备份 第' + (lsPos.chapterIndex + 1) + '章 b' + lsPos.blockIndex + '），取靠后者');
     }
-    return best || { chapterIndex: 0, blockIndex: 0, ratio: 0 };
+    return best;
   },
 
   _diagPush(s) {
@@ -432,9 +439,32 @@ export const reader = {
       this._diagPush('章节列表仍不完整：' + this.titles.length + '/' + (book.chapterCount || '?'));
       this.toast('章节数据没读全，请退出重进一次');
     }
-    this.el.bookName.textContent = book.title;
     this.applyStyle();
-    const p = this.readPos(book);
+    let p = this.readPos(book);
+    if (!p) {
+      // book 可能只是启动瞬间的旧快照（冷启动、后台被回收后重进尤其明显）：
+      // 位置信息不全时直接问库要一次，别拿「没有位置」当「从第 1 章开始」。
+      let fresh = null;
+      try { fresh = await db.getBook(book.id); } catch (e) { this._diagPush('库复查失败 ' + (e.message || e)); }
+      if (fresh) { book = fresh; this.book = book; }
+      const fp = fresh && fresh.progress;
+      if (fp && typeof fp === 'object'
+          && ((fp.chapterIndex | 0) > 0 || (fp.blockIndex | 0) > 0 || (+fp.ratio || 0) > 0.02)) {
+        p = {
+          chapterIndex: Math.max(0, fp.chapterIndex | 0),
+          blockIndex: Math.max(0, fp.blockIndex | 0),
+          ratio: Math.min(1, Math.max(0, +fp.ratio || 0)),
+        };
+        this._diagPush('库内复查到位置：第' + (p.chapterIndex + 1) + '章 b' + p.blockIndex);
+      }
+    }
+    if (!p) {
+      // 库里确实没有进度（新书）才算「从第 1 章开始」；读不到数据不是同义词。
+      this._diagPush('定位失败：库内也无进度，保持库内位置不动');
+      this.toast('进度数据没读全，请退出重进一次');
+      return false;
+    }
+    this.el.bookName.textContent = book.title;
     const wantIdx = Math.max(0, p.chapterIndex || 0);
     let rblock = p.blockIndex || 0;
     let rratio = p.ratio || 0;
@@ -460,6 +490,15 @@ export const reader = {
     for (const t of this.titles) { acc += t.len || 0; this.charsBefore.push(acc); }
 
     this._baseChapter = idx;
+    // 本次定位的决策留档：下次出现「进去是第 1 章」时，直接看这一行就知道
+    // 是库里没位置、目录没读全，还是被原生听书位置顶的。
+    try {
+      localStorage.setItem('nr.open.' + book.id, JSON.stringify({
+        ts: Date.now(), want: wantIdx, got: idx, block: rblock,
+        ratio: +rratio.toFixed(3), titles: this.titles.length,
+        dbCh: book.progress ? (book.progress.chapterIndex | 0) : null,
+      }));
+    } catch (e) {}
     // 本次 open 的目标位置立即成为唯一可信位置，并作为「已落盘」基准
     this._setPos(idx, rblock, rratio);
     this._saved = { chapterIndex: idx, blockIndex: rblock, ratio: rratio };
@@ -634,6 +673,14 @@ export const reader = {
     // 与「回位 / 自动续读」区分开，否则会被防回退逻辑当成异常
     const userNav = !opt.restore && !opt.auto && !opt.keepIndex;
     if (userNav) this._posNavAt = Date.now();
+    // 目录没读全时，Math.min 会把「第 175 章」静默夹成第 1 章——用户看到的就是
+    // 「某次进去是第一章」。跨度大就直接拒绝，让上层去补目录，而不是就地降到章首。
+    // 跨度不超过 2 章仍按原样夹取：那是「下一章」按钮在末章的正常越界。
+    if (index > this.titles.length - 1 + 2) {
+      this._diagPush('拒绝越界加载：第' + (index + 1) + '章 超出目录 ' + this.titles.length + ' 章');
+      this.toast('章节数据没读全，请退出重进一次');
+      return;
+    }
     index = Math.max(0, Math.min(index, this.titles.length - 1));
     this.chapterIndex = index;
     this._loadingIndex = index;          // 到新章数据取回为止，禁止写进度
@@ -1266,6 +1313,15 @@ export const reader = {
     // 章内前进后退属于正常阅读，由 _pos 的来源把关。
     const prev = this._saved;
     const userJumped = this._posNavAt && Date.now() - this._posNavAt < 8000;
+    // 章号「归零」也要拦。定位失败时 open 会把目标算成第 1 章，
+    // _saved 同步变成 0，上面那条跨章防回退就判不出来了——基准因此取库里最后落盘的位置。
+    // 用户真的退回第 1 章重读走的是目录/上下章，带 _posNavAt，不受影响。
+    const dbCh = this.book && this.book.progress ? (this.book.progress.chapterIndex | 0) : 0;
+    if (!userJumped && dbCh > 0 && chIdx === 0) {
+      this._diagPush('拦截：拒绝把第' + (dbCh + 1) + '章写成第 1 章');
+      this._wlog(chIdx, block, 'blocked-zero');
+      return;
+    }
     if (!userJumped && prev && chIdx < prev.chapterIndex) {
       this._diagPush('拦截：拒绝从第' + (prev.chapterIndex + 1) + '章退到第' + (chIdx + 1) + '章');
       this._wlog(prev.chapterIndex, prev.blockIndex, 'blocked-regress');
