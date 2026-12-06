@@ -2,12 +2,12 @@
  * reader.js — 阅读器核心：章节渲染、进度记录与恢复、目录跳转、朗读联动
  */
 
-import { db, newId } from './db.js?v=1.61';
-import { settings, saveSettings } from './settings.js?v=1.61';
-import { splitSentences } from './parser.js?v=1.61';
-import { Speaker } from './tts.js?v=1.61';
-import { buildVoices } from './roles.js?v=1.61';
-import { roleBookOf } from './rolebook.js?v=1.61';
+import { db, newId } from './db.js?v=1.62';
+import { settings, saveSettings } from './settings.js?v=1.62';
+import { splitSentences } from './parser.js?v=1.62';
+import { Speaker } from './tts.js?v=1.62';
+import { buildVoices } from './roles.js?v=1.62';
+import { roleBookOf } from './rolebook.js?v=1.62';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -148,7 +148,9 @@ export const reader = {
     // 退出/切后台/被系统杀掉前都存一次
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) this.saveProgress(true);
-      else this.retryRestore();          // 页面真正可见后，若还没回到位就再补一次
+      // 页面真正可见后，若还没回到位就再补一次；再做一次「位置漂移自检」——
+      // WebView 从后台恢复会重新布局，scrollTop 常被清零，可信位置却没变。
+      else { this.retryRestore(); this._resyncOnShow(); }
     });
     window.addEventListener('pagehide', () => this.saveProgress(true));
     window.addEventListener('beforeunload', () => this.saveProgress(true));
@@ -673,6 +675,18 @@ export const reader = {
     // 与「回位 / 自动续读」区分开，否则会被防回退逻辑当成异常
     const userNav = !opt.restore && !opt.auto && !opt.keepIndex;
     if (userNav) this._posNavAt = Date.now();
+    // 一次往回跨 20 章以上的换章请求，只可能是某个异步回调把章号算成了 0。
+    // 用户真要回前面读走目录/进度条，那条路带 _posNavAt，不受这条限制。
+    // 拦下时把调用栈留档：下次再出现就知道是谁在偷偷换章。
+    if (!userNav && this.chapterIndex - index > 20) {
+      try {
+        const st = (new Error().stack || '').split('\n').slice(2, 5).join(' / ').replace(/https?:\/\/[^/]+/g, '');
+        localStorage.setItem('nr.load.' + ((this.book && this.book.id) || 'x'),
+          JSON.stringify({ ts: Date.now(), from: this.chapterIndex, to: index, st }));
+      } catch (e) { /* ignore */ }
+      this._diagPush('拦截：异常回跳 第' + (this.chapterIndex + 1) + '→第' + (index + 1) + '章');
+      return;
+    }
     // 目录没读全时，Math.min 会把「第 175 章」静默夹成第 1 章——用户看到的就是
     // 「某次进去是第一章」。跨度大就直接拒绝，让上层去补目录，而不是就地降到章首。
     // 跨度不超过 2 章仍按原样夹取：那是「下一章」按钮在末章的正常越界。
@@ -690,6 +704,7 @@ export const reader = {
     this._holdTimer = null;
     clearTimeout(this._retryTimer);
     this._retryTimer = null;
+    clearTimeout(this._resyncT);       // 换章后不要再补回上一章的位置
 
     // 换章窗口里 pages 和 translateX 都还是旧章的，这期间的翻页请求全部忽略，
     // 否则会被算成「新章第 2 页」——用户看到的就是第 1 页被跳过。
@@ -1051,6 +1066,27 @@ export const reader = {
     this._restoreTries = (this._restoreTries || 0) + 1;
     this._diagPush('可见后补一次：' + this._restoreTries);
     this.restoreTo(this._want.block, this._want.ratio);
+  },
+
+  /**
+   * 从后台切回来时做一次位置自检。
+   * 真机上「切出去回微信再回来」，WebView 会重新布局并把 scrollTop 清零，
+   * 而可信位置没变——用户看到的就是「一回来停在章首」，滑回去之后
+   * 下一笔滚动又从章首开始记账。这里在版面稳定后按回可信位置。
+   */
+  _resyncOnShow() {
+    if (!this.book || !this._pos || !this.hasLayout()) return;
+    clearTimeout(this._resyncT);
+    this._resyncT = setTimeout(() => {
+      if (document.hidden || !this.book || !this._pos || !this.hasLayout()) return;
+      const block = this._pos.blockIndex || 0;
+      const cur = this.currentBlock();
+      if (cur === block) return;
+      this._diagPush('回到前台位置漂了 b' + cur + '→补回 b' + block);
+      // 这次不是用户动作，允许回位（否则 _scrollRestore 会因「用户已滚动」放弃）
+      this._userScrolled = false;
+      this.restoreTo(block, this._pos.ratio);
+    }, 300);
   },
 
   /** 连点章节标题 3 次触发：把位置相关的数据摊开，方便截图排查 */
