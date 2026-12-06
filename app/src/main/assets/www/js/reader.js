@@ -2,12 +2,12 @@
  * reader.js — 阅读器核心：章节渲染、进度记录与恢复、目录跳转、朗读联动
  */
 
-import { db, newId } from './db.js?v=1.57';
-import { settings, saveSettings } from './settings.js?v=1.57';
-import { splitSentences } from './parser.js?v=1.57';
-import { Speaker } from './tts.js?v=1.57';
-import { buildVoices } from './roles.js?v=1.57';
-import { roleBookOf } from './rolebook.js?v=1.57';
+import { db, newId } from './db.js?v=1.58';
+import { settings, saveSettings } from './settings.js?v=1.58';
+import { splitSentences } from './parser.js?v=1.58';
+import { Speaker } from './tts.js?v=1.58';
+import { buildVoices } from './roles.js?v=1.58';
+import { roleBookOf } from './rolebook.js?v=1.58';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -447,6 +447,11 @@ export const reader = {
       this.highlight(rblock);
       this.speaker.emit();
     }
+    // 把「应用认为你读到哪」直接显示出来：位置对不对不用猜，也不用翻诊断。
+    const pos = this._pos || { chapterIndex: this.chapterIndex, ratio: rratio };
+    const rp = Math.round((pos.ratio || 0) * 100);
+    if ((pos.chapterIndex || 0) === 0 && rp < 2) this.toast('从第 1 章开头开始');
+    else this.toast('续读 第' + ((pos.chapterIndex || 0) + 1) + '章' + (rp > 0 ? ' · 本章 ' + rp + '%' : ''));
     return true;
   },
 
@@ -643,6 +648,15 @@ export const reader = {
     this._saved = { chapterIndex: index, blockIndex: toEnd ? 0 : wantBlock, ratio: toEnd ? 1 : wantRatio };
 
     if (needRestore) {
+      // 恢复慢时先把正文藏住：真机首帧要 1 秒以上时，用户会先看到「章首」
+      // 再被跳走，主观上就是「位置没保存」。180ms 内恢复完就不藏，正常情况无感。
+      clearTimeout(this._veilT);
+      this._veilT = setTimeout(() => {
+        if (!this._restoreDone && this.el.text) {
+          this.el.text.style.visibility = 'hidden';
+          this.el.text.dataset.veil = '1';
+        }
+      }, 180);
       if (toEnd) this.restoreTo(0, 1, false);
       else this.restoreTo(wantBlock, wantRatio);
       if (!toEnd) this._watchLayout(wantBlock, wantRatio);
@@ -680,86 +694,116 @@ export const reader = {
     // 否则它会把新章的位置顶到旧章的目标上（表现为"跳章后位置乱跑"）。
     const seq = this._restoreSeq = (this._restoreSeq || 0) + 1;
     this._restoring = true;
-    // 真机首帧常常要 1 秒以上才有高度（字体、WebView 合成），档位拉长一点，
-    // 多给几次机会，别在第一轮量到 0 就放弃
-    const delays = [0, 50, 120, 260, 480, 800];
     let ok = false;
 
-    for (let k = 0; k < delays.length && !ok; k++) {
-      if (delays[k]) await new Promise(r => setTimeout(r, delays[k]));
-      if (seq !== this._restoreSeq) { this._restoring = false; return; }   // 已被更新的回位取代
-      // 回位没落定之前页码不可信，期间的翻页请求先压住（循环结束即释放）
-      this._navLockUntil = Date.now() + 400;
-      if (this._userScrolled) { this._diagPush('k' + k + ' 用户已滚动，放弃'); break; }
-      if (k === 3 && document.fonts && document.fonts.ready) {
-        try { await document.fonts.ready; } catch (e) {}
-      }
-
-      if (pm) {
+    if (pm) {
+      // 翻页模式：要先量出每页容量才谈页码，按档位重试即可
+      const delays = [0, 50, 120, 260, 480, 800];
+      for (let k = 0; k < delays.length && !ok; k++) {
+        if (delays[k]) await new Promise(r => setTimeout(r, delays[k]));
+        if (seq !== this._restoreSeq) { this._restoring = false; this._clearVeil(); return; }
+        this._navLockUntil = Date.now() + 400;
+        if (this._userScrolled) { this._diagPush('k' + k + ' 用户已滚动，放弃'); break; }
+        if (k === 3 && document.fonts && document.fonts.ready) {
+          try { await document.fonts.ready; } catch (e) {}
+        }
         this.measurePages(true);
         if (this.pages <= 1) {
-          // 整章一屏能放下：本来就该停在第 1 页；多等两轮就接受，别白耗时间
           this._diagPush('k' + k + ' 页数未测出 p=' + this.pages);
           if (k >= 2) ok = true;
           continue;
         }
         const el = block > 0 ? this.spans[block] : null;
-        let p = el ? Math.round(el.offsetLeft / (this.step || 1)) : 0;
-        // offsetLeft 在多列布局里不一定可靠，block 定位失败就用比例
-        if ((p <= 0 || p >= this.pages) && ratio > 0.02) p = Math.round(ratio * (this.pages - 1));
-        p = Math.max(0, Math.min(this.pages - 1, p));
-        this.page = p;
+        let pg = el ? Math.round(el.offsetLeft / (this.step || 1)) : 0;
+        if ((pg <= 0 || pg >= this.pages) && ratio > 0.02) pg = Math.round(ratio * (this.pages - 1));
+        pg = Math.max(0, Math.min(this.pages - 1, pg));
+        this.page = pg;
         this.el.content.style.transition = 'none';
-        this.el.content.style.transform = `translateX(${-p * this.step}px)`;
-        ok = true;                       // 算出了页码并应用，就算成功（p=0 就是本来在开头）
-        this._diagPush('k' + k + ' 翻页 p=' + p + '/' + this.pages);
-        if (ok) requestAnimationFrame(() => { this.el.content.style.transition = ''; });
-      } else {
-        const max = sc.scrollHeight - sc.clientHeight;
-        if (max <= 0) { this._diagPush('k' + k + ' 高度未就绪'); continue; }
-        const el = block > 0 ? this.spans[block] : null;
-        let y = 0;
-        if (el) {
-          const r = el.getBoundingClientRect(), sr = sc.getBoundingClientRect();
-          y = r.top - sr.top + sc.scrollTop - 8;
-        } else if (ratio > 0.02) {
-          y = ratio * max;
-        }
-        y = Math.max(0, Math.min(max, Math.round(y)));
-        sc.scrollTop = y;
-        this._progTop = Math.round(sc.scrollTop);   // 程序赋值，别被当成用户滚动
-        let got = sc.scrollTop;
-        if (Math.abs(got - y) > 24) {
-          // scrollTop 被忽略：让浏览器自己把目标元素滚到顶部
-          if (el) {
-            try { el.scrollIntoView({ block: 'start' }); } catch (e) { try { el.scrollIntoView(true); } catch (e2) {} }
-            if (sc.scrollTop > 8) sc.scrollTop -= 8;
-          } else {
-            sc.scrollTop = y;
-          }
-          this._progTop = Math.round(sc.scrollTop);
-          got = sc.scrollTop;
-        }
-        this._diagPush('k' + k + ' 目标=' + y + ' 实到=' + got + ' max=' + Math.round(max));
-        ok = y === 0 || Math.abs(got - y) <= 48;
+        this.el.content.style.transform = `translateX(${-pg * this.step}px)`;
+        ok = true;
+        this._diagPush('k' + k + ' 翻页 p=' + pg + '/' + this.pages);
+        requestAnimationFrame(() => { this.el.content.style.transition = ''; });
       }
+    } else {
+      ok = await this._scrollRestore(sc, block, ratio, seq);
     }
 
+    if (seq !== this._restoreSeq) { this._restoring = false; return; }
     this._restoring = false;
     this._userScrolled = false;
     this._restoreDone = ok;
     this._navLockUntil = 0;      // 回位落定，放开翻页
     this._diagPush('恢复' + (ok ? '成功' : '失败') + ' 目标block=' + block + ' ratio=' + (ratio || 0).toFixed(3));
+    this._clearVeil();
     if (ok && hold !== false) this._holdPos(block, ratio);
     this.afterRender();
 
-    // 兜底：过 800ms 还没到位，再补一次（真机布局可能更慢）
+    // 兜底：还没到位就再补一次（真机布局可能更慢）
     if (!ok && (this._restoreTries || 0) < 2) {
       this._restoreTries = (this._restoreTries || 0) + 1;
       clearTimeout(this._retryTimer);
       this._retryTimer = setTimeout(() => {
         if (!this._restoreDone && !this._userScrolled) this.restoreTo(block, ratio);
-      }, 800);
+      }, 600);
+    }
+  },
+
+  /**
+   * 滚动模式的回位。判据不是「试了几次」，而是「版面有高度 且 scrollTop 真的落在目标上」。
+   * 真机 WebView 的首帧高度可能要 1~2 秒才出现（字体、合成、慢设备），
+   * 固定 6 档累计只有 1.7 秒，提前放弃就停在章首——这正是反复出现的那个现象。
+   * 这里每 16ms 轮询，最长 3 秒，高度一就绪立刻落位，落位后立刻返回。
+   */
+  async _scrollRestore(sc, block, ratio, seq) {
+    const deadline = Date.now() + 4000;
+    let lastLog = 0;
+    while (Date.now() < deadline) {
+      if (seq !== this._restoreSeq) return false;
+      if (this._userScrolled) { this._diagPush('用户已滚动，放弃回位'); return false; }
+      if (!this.hasLayout()) { await new Promise(r => setTimeout(r, 16)); continue; }
+      this._navLockUntil = Date.now() + 400;
+      const max = sc.scrollHeight - sc.clientHeight;
+      if (max <= 0) { await new Promise(r => setTimeout(r, 16)); continue; }
+      const el = block > 0 ? this.spans[block] : null;
+      let y = 0;
+      if (el) {
+        const r = el.getBoundingClientRect(), sr = sc.getBoundingClientRect();
+        y = r.top - sr.top + sc.scrollTop - 8;
+      } else if (ratio > 0.02) {
+        y = ratio * max;
+      }
+      y = Math.max(0, Math.min(max, Math.round(y)));
+      if (Math.abs(sc.scrollTop - y) > 4) {
+        sc.scrollTop = y;
+        this._progTop = Math.round(sc.scrollTop);
+        // scrollTop 被忽略时让浏览器自己把目标元素滚到顶
+        if (Math.abs(sc.scrollTop - y) > 24 && el) {
+          try { el.scrollIntoView({ block: 'start' }); } catch (e) { try { el.scrollIntoView(true); } catch (e2) {} }
+          if (sc.scrollTop > 8) sc.scrollTop -= 8;
+          this._progTop = Math.round(sc.scrollTop);
+        }
+      }
+      if (Math.abs(sc.scrollTop - y) <= 4) {
+        this._diagPush('到位 目标=' + y + ' 实到=' + Math.round(sc.scrollTop) + ' max=' + Math.round(max));
+        return true;
+      }
+      if (Date.now() - lastLog > 600) {
+        lastLog = Date.now();
+        this._diagPush('等待到位 目标=' + y + ' 实到=' + Math.round(sc.scrollTop) + ' max=' + Math.round(max));
+      }
+      await new Promise(r => setTimeout(r, 16));
+    }
+    this._diagPush('4 秒未到位 max=' + Math.round(sc.scrollHeight - sc.clientHeight) + ' top=' + Math.round(sc.scrollTop));
+    return false;
+  },
+
+  /** 恢复慢时先藏住正文，避免用户看到「章首」再跳过去；恢复完立刻放出 */
+  _clearVeil() {
+    clearTimeout(this._veilT);
+    this._veilT = null;
+    if (this.el.text && this.el.text.dataset.veil) {
+      this.el.text.style.visibility = '';
+      delete this.el.text.dataset.veil;
     }
   },
 
@@ -771,6 +815,7 @@ export const reader = {
     this._restoreSeq = (this._restoreSeq || 0) + 1;   // 让正在 await 的回位循环立刻退出
     this._restoring = false;
     this._hold = null;
+    this._clearVeil();
     try { if (this._ro) this._ro.disconnect(); } catch (e) {}
     this._ro = null;
     clearTimeout(this._roT);
@@ -792,7 +837,7 @@ export const reader = {
       let fires = 0;
       const ro = new ResizeObserver(() => {
         if (this._restoreDone || this._userScrolled) { try { ro.disconnect(); } catch (e) {} if (this._ro === ro) this._ro = null; return; }
-        if (++fires > 4) { try { ro.disconnect(); } catch (e) {} if (this._ro === ro) this._ro = null; return; }
+        if (++fires > 10) { try { ro.disconnect(); } catch (e) {} if (this._ro === ro) this._ro = null; return; }
         clearTimeout(this._roT);
         this._roT = setTimeout(() => {
           if (!this._restoreDone && !this._userScrolled) {
@@ -804,7 +849,7 @@ export const reader = {
       ro.observe(this.el.content);
       if (this.el.text) ro.observe(this.el.text);
       this._ro = ro;
-      setTimeout(() => { try { ro.disconnect(); } catch (e) {} if (this._ro === ro) this._ro = null; }, 4000);
+      setTimeout(() => { try { ro.disconnect(); } catch (e) {} if (this._ro === ro) this._ro = null; }, 10000);
     } catch (e) { /* 老 WebView 不支持就算了，restoreTo 自己还有重试 */ }
   },
 
