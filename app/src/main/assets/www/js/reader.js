@@ -2,12 +2,12 @@
  * reader.js — 阅读器核心：章节渲染、进度记录与恢复、目录跳转、朗读联动
  */
 
-import { db, newId } from './db.js?v=1.56';
-import { settings, saveSettings } from './settings.js?v=1.56';
-import { splitSentences } from './parser.js?v=1.56';
-import { Speaker } from './tts.js?v=1.56';
-import { buildVoices } from './roles.js?v=1.56';
-import { roleBookOf } from './rolebook.js?v=1.56';
+import { db, newId } from './db.js?v=1.57';
+import { settings, saveSettings } from './settings.js?v=1.57';
+import { splitSentences } from './parser.js?v=1.57';
+import { Speaker } from './tts.js?v=1.57';
+import { buildVoices } from './roles.js?v=1.57';
+import { roleBookOf } from './rolebook.js?v=1.57';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -110,20 +110,35 @@ export const reader = {
       this.goPage(this.page + (dx < 0 ? 1 : -1));
     }, { passive: true });
 
+    // 手势标记：只有「真正的手指滚动」才允许改写阅读位置。
+    // 字体晚到改变行高、换章归零、程序回位都会触发 scroll 事件，
+    // 这些如果被当成用户阅读动作，一次版面抖动就会把进度写成章首。
+    const gestureStart = () => { this._gestureAt = Date.now(); this._gestureHeld = true; };
+    const gestureEnd = () => { this._gestureHeld = false; this._gestureAt = Date.now(); };
+    ['touchstart', 'touchmove'].forEach(ev =>
+      this.el.scroll.addEventListener(ev, gestureStart, { passive: true }));
+    ['touchend', 'touchcancel'].forEach(ev =>
+      this.el.scroll.addEventListener(ev, gestureEnd, { passive: true }));
+    this.el.scroll.addEventListener('wheel', () => { gestureStart(); gestureEnd(); }, { passive: true });
+    this.el.scroll.addEventListener('mousedown', gestureStart, { passive: true });
+    window.addEventListener('mouseup', gestureEnd);
+    window.addEventListener('wheel', gestureEnd, { passive: true });
+
     let timer = null;
     this.el.scroll.addEventListener('scroll', () => {
       if (settings.scrollMode === 'page') return;
       this.updateProgressBar();
-      // 先同步写一份本地备份：手机上滑完立刻划掉 App / 被系统回收，
-      // 350ms 的防抖根本来不及，只有同步写能保住位置
-      this.savePosQuick();
+      // 同步写一份本地备份：手机上滑完立刻划掉 App，防抖的 400ms 根本等不到
+      if (!this._noteScroll()) return;
       clearTimeout(timer);
-      timer = setTimeout(() => this.saveProgress(), 350);
+      timer = setTimeout(() => this.saveProgress(), 400);
     }, { passive: true });
 
-    // 用户自己动手了就放弃自动定位，避免"回位"跟用户抢滚动条
+    // 用户真的动手了就放弃自动定位，避免「回位」跟用户抢滚动条。
+    // 只认会改变滚动位置的动作：单击（开/关工具栏）不算，
+    // 否则点一下工具栏，后续字体晚到的版面抖动就没人按住了。
     const markUser = () => { this._userScrolled = true; this._hold = null; };
-    ['touchstart', 'wheel', 'mousedown', 'keydown'].forEach(ev =>
+    ['touchmove', 'wheel', 'mousedown', 'keydown'].forEach(ev =>
       this.el.scroll.addEventListener(ev, markUser, { passive: true }));
 
     window.addEventListener('resize', () => {
@@ -151,6 +166,50 @@ export const reader = {
 
   /* ---------------- 位置持久化（双写：IndexedDB + localStorage） ---------------- */
   posKey() { return 'nr.pos.' + (this.book ? this.book.id : ''); },
+  navKey(id) { return 'nr.nav.' + (id || (this.book ? this.book.id : '')); },
+
+  /**
+   * 唯一可信的阅读位置。只由三类来源改写：
+   *   1) 用户手势产生的滚动 / 翻页
+   *   2) 换章时的目标位置（目录跳转、上下章、跨章续读）
+   *   3) 回位目标（恢复上次位置）
+   * 绝不「现量版面再落盘」——真机首帧量不到高度时量到的是 0，
+   * 那一笔写下去就是「一进去停在章首」，而且要等到下一次正确写入才自愈。
+   */
+  _setPos(chapterIndex, blockIndex, ratio) {
+    const p = {
+      chapterIndex: Math.max(0, chapterIndex | 0),
+      blockIndex: Math.max(0, blockIndex | 0),
+      ratio: Math.min(1, Math.max(0, +ratio || 0)),
+    };
+    this._pos = p;
+    this._lastPos = p;                 // 旧字段保留：诊断与旧测试仍读它
+    this.savePosLocal(p);
+    return p;
+  },
+
+  /** 这次 scroll 是用户在读书吗？是则更新位置并返回 true */
+  _noteScroll() {
+    if (!this.book || !this.chapter) return false;
+    const top = this.el.scroll.scrollTop;
+    // 紧随我们自己赋值（回位/按住/换章归零）而来的 scroll，不是用户动作
+    if (this._progTop != null) {
+      if (Math.abs(top - this._progTop) <= 8) return false;
+      this._progTop = null;
+    }
+    // 前面没有手势：字体加载、行高变化、版面重排都会改 scrollTop，一律不采信
+    const gesture = this._gestureHeld || (this._gestureAt && Date.now() - this._gestureAt < 1200);
+    if (!gesture) return false;
+    if (this._restoring || this._loadingIndex != null) return false;
+    if (!this.hasLayout()) return false;
+    const block = this.currentBlock(), ratio = this.currentRatio();
+    const prev = this._pos;
+    // 没实质变化就不写盘：滚动事件很密，避免无谓的同步 IO
+    if (prev && prev.chapterIndex === this.chapterIndex
+        && prev.blockIndex === block && Math.abs(prev.ratio - ratio) < 0.002) return false;
+    this._setPos(this.chapterIndex, block, ratio);
+    return true;
+  },
 
   savePosLocal(p) {
     try {
@@ -163,47 +222,48 @@ export const reader = {
     } catch (e) {}
   },
 
-  /**
-   * 滚动过程中同步备份一次（只写 localStorage，不等数据库）。
-   * 手机上「滑完随手划掉 App」很常见，防抖还没到点进程就没了；
-   * 同步写是唯一来得及的一步，数据库随后再补。
-   */
-  savePosQuick() {
-    if (!this.book || !this.chapter) return;
-    if (!this.hasLayout()) return;
-    if (this._restoring) return;                 // 回位途中不写，避免把 0 写进去
-    const ratio = this.currentRatio();
-    const block = this.currentBlock();
-    const sc = this.el.scroll;
-    this._lastPos = { chapterIndex: this.chapterIndex, blockIndex: block, ratio };
-    this.savePosLocal({
-      chapterIndex: this.chapterIndex, blockIndex: block, ratio,
-      top: Math.round(sc.scrollTop), max: Math.round(sc.scrollHeight - sc.clientHeight),
-    });
-  },
+  /** 兼容旧调用：立即把可信位置写一份本地备份（不等数据库） */
+  savePosQuick() { return this._noteScroll(); },
 
-  /** 取较新的那份：localStorage 比数据库新（数据库写失败时）就用它 */
+  /**
+   * 得出该从哪儿续读。
+   * 库与本地备份不一致时取「更靠后」的那份：位置只会因用户自己往回读而变小，
+   * 那种情况两份是同一笔写入、不会不一致；不一致就说明有一份被写坏过。
+   */
   readPos(book) {
-    const p = (book && book.progress) || {};
-    const dbTs = (book && book.lastReadAt) || 0;
-    let ls = null;
-    try { ls = JSON.parse(localStorage.getItem('nr.pos.' + book.id) || 'null'); } catch (e) {}
-    // 本地备份比库里更靠后：说明库被写坏过（或写库失败），以备份为准。
-    // 用户主动回读时库与备份是同一笔写下去的，两边一致，不会命中这个分支。
-    // 这条不要求库恰好是严格的 0,0——「第 1 章第 5 句」这种半坏状态同样要救回来。
-    const lsAhead = ls && (
-      (ls.chapterIndex || 0) > (p.chapterIndex || 0)
-      || ((ls.chapterIndex || 0) === (p.chapterIndex || 0)
-        && ((ls.blockIndex || 0) > (p.blockIndex || 0) + 3 || (ls.ratio || 0) > (p.ratio || 0) + 0.05)));
-    if (lsAhead) {
-      this._diagPush('备份比库靠后，用备份 第' + ((ls.chapterIndex || 0) + 1) + '章 block=' + (ls.blockIndex || 0));
-      return ls;
+    const norm = o => (o && typeof o === 'object') ? {
+      chapterIndex: Math.max(0, o.chapterIndex | 0),
+      blockIndex: Math.max(0, o.blockIndex | 0),
+      ratio: Math.min(1, Math.max(0, +o.ratio || 0)),
+    } : null;
+    const dbPos = norm(book && book.progress);
+    let lsPos = null;
+    try { lsPos = norm(JSON.parse(localStorage.getItem('nr.pos.' + book.id) || 'null')); } catch (e) {}
+
+    // 用户刚刚主动跳到某章（目录/上下章/重置）：以这次跳章为准，
+    // 不能拿「更靠后」的旧记录把他顶回去
+    let nav = null;
+    try { nav = JSON.parse(localStorage.getItem('nr.nav.' + book.id) || 'null'); } catch (e) {}
+    if (nav && Date.now() - (nav.ts || 0) < 10 * 60 * 1000) {
+      this._diagPush('按主动跳章标记取第' + ((nav.chapterIndex | 0) + 1) + '章');
+      return { chapterIndex: Math.max(0, nav.chapterIndex | 0), blockIndex: 0, ratio: 0 };
     }
-    if (ls && ls.ts > dbTs + 500) {
-      this._diagPush('用本地备份位置 ts=' + ls.ts + ' > 库 ' + dbTs);
-      return ls;
+
+    const ahead = (a, b) => {
+      if (!b) return true;
+      if (a.chapterIndex !== b.chapterIndex) return a.chapterIndex > b.chapterIndex;
+      if (a.blockIndex !== b.blockIndex) return a.blockIndex > b.blockIndex;
+      return a.ratio > b.ratio + 0.01;
+    };
+    let best = dbPos || lsPos;
+    if (lsPos && (!dbPos || ahead(lsPos, dbPos))) best = lsPos;
+    if (lsPos && dbPos && (lsPos.chapterIndex !== dbPos.chapterIndex
+        || Math.abs(lsPos.blockIndex - dbPos.blockIndex) > 2
+        || Math.abs(lsPos.ratio - dbPos.ratio) > 0.02)) {
+      this._diagPush('两份位置不一致（库 第' + (dbPos.chapterIndex + 1) + '章 b' + dbPos.blockIndex
+        + ' / 备份 第' + (lsPos.chapterIndex + 1) + '章 b' + lsPos.blockIndex + '），取靠后者');
     }
-    return p;
+    return best || { chapterIndex: 0, blockIndex: 0, ratio: 0 };
   },
 
   _diagPush(s) {
@@ -215,12 +275,18 @@ export const reader = {
   /** 手动重置进度/重新解析时，本地备份也要一起清掉 */
   clearPos(id) {
     try { localStorage.removeItem('nr.pos.' + id); } catch (e) {}
+    try { localStorage.removeItem('nr.nav.' + id); } catch (e) {}
     // 原生那边落盘的朗读位置同样作废，否则下次又被旧位置顶回去
     try {
       const n = this.speaker && this.speaker.native;
       if (n && n.clearLastPos) n.clearLastPos();
     } catch (e) {}
     this._baseChapter = 0;
+    this._saved = null;
+    if (!this.book || this.book.id === id) {
+      this._pos = null;
+      this._lastPos = null;
+    }
   },
 
   /* ---------------- 打开书籍 ---------------- */
@@ -238,6 +304,41 @@ export const reader = {
     const expect = (book && book.chapterCount) || 0;
     if (!expect) return this.titles.length === 0;
     return this.titles.length < expect;
+  },
+
+  /**
+   * 章号超出已读章数时的兜底。
+   * IndexedDB 的游标遍历可能被并发事务打断、只读到前几章；这时把章号
+   * 夹到 titles.length-1 就正好夹成第 1 章——用户看到的就是「某次进去是第一章」。
+   * 这里改为：补读目录 → 直读目标章确认 → 用真实章节补齐目录项。
+   */
+  async _ensureChapterList(book, need) {
+    for (let r = 0; r < 5 && !(this.titles.length > need); r++) {
+      await new Promise(res => setTimeout(res, 100 * (r + 1)));
+      this.titles = await db.getTitles(book.id);
+    }
+    if (this.titles.length > need) {
+      this._diagPush('重读目录补全到 ' + this.titles.length + ' 章');
+      return need;
+    }
+    // 目录读不全，但目标章正文可能读得到：直读一次确认这本书真有这一章
+    let ch = null;
+    for (let r = 0; !ch && r < 2; r++) {
+      try { ch = await db.getChapter(book.id, need); } catch (e) { ch = null; }
+    }
+    if (ch) {
+      for (let i = this.titles.length; i <= need; i++) {
+        this.titles.push({
+          index: i,
+          title: (i === need && ch.title) || ('第 ' + (i + 1) + ' 章'),
+          len: i === need ? (ch.len || String(ch.text || '').length) : 0,
+        });
+      }
+      this._diagPush('目录缺项，直读目标章补齐到 ' + this.titles.length + ' 章');
+      return need;
+    }
+    this._diagPush('目标第' + (need + 1) + '章不存在，退回第' + this.titles.length + '章');
+    return Math.max(0, this.titles.length - 1);
   },
 
   async open(book) {
@@ -274,24 +375,29 @@ export const reader = {
       this._diagPush('章节列表仍不完整：' + this.titles.length + '/' + (book.chapterCount || '?'));
       this.toast('章节数据没读全，请退出重进一次');
     }
-    this.charsBefore = [0];
-    let acc = 0;
-    for (const t of this.titles) { acc += t.len || 0; this.charsBefore.push(acc); }
-
     this.el.bookName.textContent = book.title;
     this.applyStyle();
     const p = this.readPos(book);
     const wantIdx = Math.max(0, p.chapterIndex || 0);
-    let idx = Math.min(wantIdx, this.titles.length - 1);
-    // 被夹回小章号就是「一进去是第 1 章」的直接原因，必须留痕，不能静默
-    if (idx !== wantIdx) {
-      this._diagPush('位置章号 ' + (wantIdx + 1) + ' 超出已读章数 ' + this.titles.length + '，已夹到 ' + (idx + 1));
-    }
     let rblock = p.blockIndex || 0;
     let rratio = p.ratio || 0;
+    // 章号超出已读章数时，不能直接夹回去（那一夹就是「一进去是第 1 章」）。
+    // 先尽力把目录补全，再用单章直读确认这本书确实有这一章。
+    let idx = wantIdx;
+    if (idx > this.titles.length - 1) {
+      this._diagPush('位置章号 ' + (wantIdx + 1) + ' 超出已读章数 ' + this.titles.length);
+      idx = await this._ensureChapterList(book, wantIdx);
+      if (idx !== wantIdx) { rblock = 0; rratio = 0; }   // 目标章真不存在：只能退到最后一章章首
+    }
+    // 目录可能刚被补齐，字数累计必须重算（进度百分比依赖它）
+    this.charsBefore = [0];
+    let acc = 0;
+    for (const t of this.titles) { acc += t.len || 0; this.charsBefore.push(acc); }
+
     this._baseChapter = idx;
-    // 记一份「可用的上次位置」：之后版面量不到时用它兜底，不会被假数据覆盖
-    this._lastPos = { chapterIndex: idx, blockIndex: rblock, ratio: rratio };
+    // 本次 open 的目标位置立即成为唯一可信位置，并作为「已落盘」基准
+    this._setPos(idx, rblock, rratio);
+    this._saved = { chapterIndex: idx, blockIndex: rblock, ratio: rratio };
 
     // 原生队列还活着（App 重进、或网页被系统重载但朗读没停）：
     // 这时朗读进度才是真的，网页里存的那份是冻结前的旧位置。
@@ -443,6 +549,10 @@ export const reader = {
     if (!this.book) return;
     // 手动翻章/跳转时停掉朗读；自动跨章续播（opt.auto）则保持播放
     if (!opt.auto && this.speaker && this.speaker.playing) this.speaker.stop();
+    // 用户自己翻章（上下章按钮、目录、翻页越界）：允许位置「往回走」，
+    // 与「回位 / 自动续读」区分开，否则会被防回退逻辑当成异常
+    const userNav = !opt.restore && !opt.auto && !opt.keepIndex;
+    if (userNav) this._posNavAt = Date.now();
     index = Math.max(0, Math.min(index, this.titles.length - 1));
     this.chapterIndex = index;
     this._loadingIndex = index;          // 到新章数据取回为止，禁止写进度
@@ -455,6 +565,9 @@ export const reader = {
     // 换章窗口里 pages 和 translateX 都还是旧章的，这期间的翻页请求全部忽略，
     // 否则会被算成「新章第 2 页」——用户看到的就是第 1 页被跳过。
     this._navLockUntil = Date.now() + 400;
+    // 加载代次：快速连点目录/连点书籍时，先发起的读取可能后返回，
+    // 若不加判断就会把旧章渲染上来——页面显示第 1 章、进度却已是第 N 章。
+    const loadSeq = this._loadSeq = (this._loadSeq || 0) + 1;
 
     let ch = await db.getChapter(this.book.id, index);
     // IndexedDB 偶发空读（冷启动/事务抢占）：再试两次，别让页面停在上一屏
@@ -462,6 +575,7 @@ export const reader = {
       await new Promise(res => setTimeout(res, 120));
       ch = await db.getChapter(this.book.id, index);
     }
+    if (loadSeq !== this._loadSeq) return;     // 已被更新的加载请求取代，本次作废
     if (!ch) {
       this._loadingIndex = null;
       this._navLockUntil = 0;
@@ -499,6 +613,7 @@ export const reader = {
       : `本章 ${ch.len || 0} 字 · 已到全书结尾`;
 
     this.el.scroll.scrollTop = 0;
+    this._progTop = 0;               // 这次归零是程序做的，紧随的 scroll 不算用户读数
     this.page = 0;
     this._userScrolled = false;
     // 多列翻页的 translateX 是「绝对页码」，不会随章节内容自动归零：
@@ -521,6 +636,11 @@ export const reader = {
       : null;
     this._restoreTries = 0;
     this._restoreDone = false;
+    // 换章目标立刻成为唯一可信位置：之后无论回位成功与否、版面能不能量，
+    // 保存写的都是这个目标，绝不会写成「章首」。
+    // 新章从顶部打开（目录跳转/自动续读）时目标就是章首，属于用户真实意图。
+    this._setPos(index, toEnd ? 0 : wantBlock, toEnd ? 1 : wantRatio);
+    this._saved = { chapterIndex: index, blockIndex: toEnd ? 0 : wantBlock, ratio: toEnd ? 1 : wantRatio };
 
     if (needRestore) {
       if (toEnd) this.restoreTo(0, 1, false);
@@ -607,6 +727,7 @@ export const reader = {
         }
         y = Math.max(0, Math.min(max, Math.round(y)));
         sc.scrollTop = y;
+        this._progTop = Math.round(sc.scrollTop);   // 程序赋值，别被当成用户滚动
         let got = sc.scrollTop;
         if (Math.abs(got - y) > 24) {
           // scrollTop 被忽略：让浏览器自己把目标元素滚到顶部
@@ -616,6 +737,7 @@ export const reader = {
           } else {
             sc.scrollTop = y;
           }
+          this._progTop = Math.round(sc.scrollTop);
           got = sc.scrollTop;
         }
         this._diagPush('k' + k + ' 目标=' + y + ' 实到=' + got + ' max=' + Math.round(max));
@@ -737,6 +859,7 @@ export const reader = {
     y = Math.max(0, Math.min(max, Math.round(y)));
     if (Math.abs(sc.scrollTop - y) > 24) {
       sc.scrollTop = y;
+      this._progTop = Math.round(sc.scrollTop);
       this._diagPush('锁定回位 目标=' + y + ' 实到=' + Math.round(sc.scrollTop));
     }
   },
@@ -763,13 +886,14 @@ export const reader = {
     try { wlog = JSON.parse(localStorage.getItem('nr.wlog') || '[]'); } catch (e) {}
     const sc = this.el.scroll;
     const lines = [
-      '【阅读位置诊断 v1.30】',
+      '【阅读位置诊断 v1.31】',
       '书: ' + (this.book ? this.book.title : '-'),
       '当前: 第' + (this.chapterIndex + 1) + '章 block=' + this.currentBlock(),
+      '可信位置: ' + (this._pos ? JSON.stringify(this._pos) : '无')
+        + ' 已落盘: ' + (this._saved ? JSON.stringify(this._saved) : '无'),
       '滚动: top=' + Math.round(sc.scrollTop) + ' / max=' + Math.round(sc.scrollHeight - sc.clientHeight),
       '屏高=' + sc.clientHeight + ' 屏宽=' + sc.clientWidth + ' 模式=' + settings.scrollMode,
       '版面可量=' + this.hasLayout() + ' 页面active=' + this.el.page.classList.contains('active'),
-      '上次有效位置: ' + (this._lastPos ? JSON.stringify(this._lastPos) : '无'),
       '回位状态: want=' + (this._want ? JSON.stringify(this._want) : '无')
         + ' done=' + this._restoreDone + ' tries=' + (this._restoreTries || 0)
         + ' 用户滚过=' + !!this._userScrolled,
@@ -777,6 +901,7 @@ export const reader = {
       '原生: ' + (ns ? ('第' + (ns.chapter + 1) + '章 ' + ((ns.index || 0) + 1) + '/' + ns.total + ' playing=' + ns.playing + ' paused=' + ns.paused) : '无'),
       '库里存的: ' + saved,
       '本地备份: ' + ls,
+      '主动跳章标记: ' + (() => { try { return localStorage.getItem(this.navKey()) || '无'; } catch (e) { return '?'; } })(),
       '写进度流水(时间|章|块|来源): ' + (wlog.length ? wlog.slice(-6).join('  ') : '空'),
     ].concat(this._diag || ['（无可重试）']);
     const txt = lines.join('\n');
@@ -876,6 +1001,8 @@ export const reader = {
     this.page = p;
     this.el.content.style.transition = 'transform .22s ease';
     this.el.content.style.transform = `translateX(${-p * this.step}px)`;
+    // 用户翻页就是明确的阅读进度，先记到可信位置再落库
+    this._setPos(this.chapterIndex, this.currentBlock(), this.currentRatio());
     this.saveProgress();
   },
 
@@ -895,6 +1022,8 @@ export const reader = {
     this.applyStyle();
     if (ready) {
       this._want = { block, ratio };
+      // 两种模式换算出的那一句就是用户当前所在，先定成可信位置
+      this._setPos(this.chapterIndex, block, ratio);
       this._restoreTries = 0;
       this._restoreDone = false;
       this._userScrolled = false;
@@ -946,45 +1075,27 @@ export const reader = {
     return res;
   },
 
+  /**
+   * 落盘进度。
+   * 关键改动：写的是 this._pos（可信位置），不再「现量 DOM 再存」。
+   * 真机上版面量不到时 DOM 停在 0，旧实现存下去就把「读到一半」变成「刚开章」，
+   * 而且要等下一次正确写入才自愈——这就是反复出现的「位置丢了」。
+   */
   async saveProgress(force) {
     if (!this.book || !this.chapter) return;
-    // 正在打开书 / 换章：this.chapter 还是旧章（甚至旧书）的内容，
-    // 这期间写进度会用错数据，把真实位置覆盖成「第 1 章开头」
+    // 正在打开书 / 换章：this.chapter 还是旧章（甚至旧书）的内容
     if (this._busyDepth > 0) return;
-    // 换章窗口中 this.chapter 还是旧章：等新章数据到手才允许写
     if (this._loadingIndex != null) return;
     // 双保险：章节对象与当前显示的章/书对不上，一律不写
     if (this.chapter.bookId && this.book.id && this.chapter.bookId !== this.book.id) return;
     if (this.chapter.index != null && this.chapter.index !== this.chapterIndex) return;
-    // 正在回位的过程中不要存，否则会把刚恢复的位置写回 0
+    // 回位还在跑：不主动存（强制存照存——写的是目标位置，不会错）
     if (this._restoring && !force) return;
 
-    let ratio = this.currentRatio();
-    let block = this.currentBlock();
-    let chIdx = this.chapterIndex;
-    let src = 'web';
-    // 阅读页已经隐藏（切到书架 / App 在后台）：DOM 量出来是 0/1 这种假值，
-    // 这种情况直接把上次存过的有效位置原样再写一次，别拿假位置覆盖
-    const blind = !this.hasLayout();
-
-    // 回位没做完就被要求存（切后台/退出）：存「目标位置」，别存半成品。
-    // _restoring 只是「循环还在跑」的标记，循环一结束它就变 false；而回位失败时
-    // DOM 仍停在章首。所以这里认的是「有目标且没恢复成功」，不能只看 _restoring，
-    // 否则一次失败的回位就会把真实位置覆盖成 0，以后每次进来都跳章头。
-    const wantPending = !!(this._want && !this._restoreDone && !this._userScrolled);
-    if ((this._restoring || wantPending) && this._want) {
-      block = this._want.block || block;
-      ratio = this._want.ratio || ratio;
-      src = 'want';
-    } else if (blind) {
-      const last = this._lastPos;
-      if (last) {
-        chIdx = last.chapterIndex; block = last.blockIndex; ratio = last.ratio;
-        src = 'blind->last';
-      } else if (!force) {
-        return;                                 // 没有可信位置就什么都不写
-      }
-    }
+    const at = this._pos;
+    if (!at) return;
+    let chIdx = at.chapterIndex, block = at.blockIndex, ratio = at.ratio;
+    let src = 'pos';
 
     // 原生队列才是真位置：后台连播会自己跨章，网页这边还冻在老章上。
     // 但只有「真的在播」或「暂停且停在当前这一章」时才采信——
@@ -992,12 +1103,11 @@ export const reader = {
     const ns = this.speaker && this.speaker.nativeState ? this.speaker.nativeState() : null;
     const nativeTrusted = ns && (ns.playing || (ns.paused && ns.chapter === this.chapterIndex));
     if (nativeTrusted && ns.chapter >= 0 && ns.chapter < this.titles.length) {
-      const nIdx = ns.index || 0;
-      if (ns.chapter !== chIdx || nIdx !== block) src = 'native';
       chIdx = ns.chapter;
-      block = nIdx;
-      ratio = ns.total > 0 ? Math.min(0.999, nIdx / ns.total) : 0;
-      this._ttsBlock = nIdx;
+      block = ns.index || 0;
+      ratio = ns.total > 0 ? Math.min(0.999, block / ns.total) : 0;
+      src = 'native';
+      this._ttsBlock = block;
     } else if (document.hidden && this.speaker && this.speaker.playing && this._ttsBlock > 0) {
       // 浏览器语音（无原生队列）时，用朗读到的那句做位置
       block = this._ttsBlock;
@@ -1005,24 +1115,13 @@ export const reader = {
       src = 'speech';
     }
 
-    // 防回退：绝不用「第 1 章第 0 句」覆盖已有进度（这是位置丢失的典型痕迹）
-    // 除非用户刚刚自己主动跳章（目录/上一章/下一章），那种情况要照实存
-    const userJustJumped = this._userNavAt && Date.now() - this._userNavAt < 60000;
-
-    // 同一章内退回章首：真机上版面没量准时恢复会失败，DOM 停在 0，
-    // 这时候存下去就把「读到一半」变成「刚开章」。用户自己滚回开头才照实存。
-    const prevPos = this._lastPos;
-    if (!userJustJumped && !this._userScrolled && prevPos
-        && prevPos.chapterIndex === chIdx && block === 0 && ratio < 0.02
-        && ((prevPos.blockIndex || 0) > 3 || (prevPos.ratio || 0) > 0.05)) {
-      this._diagPush('拦截：拒绝把第' + (chIdx + 1) + '章位置退回章首（原 block=' + prevPos.blockIndex + '）');
-      this._wlog(chIdx, 0, 'blocked-head');
-      return;
-    }
-
-    if (chIdx === 0 && block === 0 && ratio < 0.01 && (this._baseChapter || 0) > 0 && !userJustJumped) {
-      this._diagPush('拦截：拒绝把进度改回第1章开头（原第' + (this._baseChapter + 1) + '章）');
-      this._wlog(0, 0, 'blocked');
+    // 防回退只做「跨章」这一层：位置往小走必须是用户自己翻章/跳目录，
+    // 章内前进后退属于正常阅读，由 _pos 的来源把关。
+    const prev = this._saved;
+    const userJumped = this._posNavAt && Date.now() - this._posNavAt < 8000;
+    if (!userJumped && prev && chIdx < prev.chapterIndex) {
+      this._diagPush('拦截：拒绝从第' + (prev.chapterIndex + 1) + '章退到第' + (chIdx + 1) + '章');
+      this._wlog(prev.chapterIndex, prev.blockIndex, 'blocked-regress');
       return;
     }
 
@@ -1037,16 +1136,20 @@ export const reader = {
       lastReadAt: Date.now(),
     };
     this._baseChapter = chIdx;
-    this._lastPos = { chapterIndex: chIdx, blockIndex: block, ratio };
+    this._pos = { chapterIndex: chIdx, blockIndex: block, ratio };
+    this._lastPos = this._pos;
+    this._saved = { chapterIndex: chIdx, blockIndex: block, ratio };
     Object.assign(this.book, patch);
     // 本地备份额外带绝对像素：同设备同字号重进时，它比按比例换算更准。
-    // 位置不来自当前 DOM（blind / want / native）时没有 top 可写，就不带。
+    // 位置不来自当前版面（native/speech）时没有可信 top，就不带。
     const scNow = this.el.scroll;
-    this.savePosLocal(src === 'web'
+    this.savePosLocal(src === 'pos' && this.hasLayout()
       ? Object.assign({}, patch.progress,
         { top: Math.round(scNow.scrollTop), max: Math.round(scNow.scrollHeight - scNow.clientHeight) })
       : patch.progress);                        // 先写本地备份，数据库失败也不丢
     this._wlog(chIdx, block, src);
+    // 已经落盘：库与备份一致了，主动跳章标记完成使命，删掉免得过期后还压着后续进度
+    try { localStorage.removeItem(this.navKey()); } catch (e) {}
     try { await db.patchBook(this.book.id, patch); } catch (e) { this._diagPush('写库失败 ' + (e.message || e)); }
     this.updateProgressBar();
   },
@@ -1065,8 +1168,20 @@ export const reader = {
     } catch (e) { return null; }
   },
 
-  /** 用户主动跳章（目录、上一章/下一章）：短时间内允许进度“往回跳” */
-  noteUserNav() { this._userNavAt = Date.now(); this._navSeq = (this._navSeq || 0) + 1; },
+  /**
+   * 用户主动跳章（目录、上一章/下一章、重置进度）：记一个标记，
+   * 下次进书以它为准——「取更靠后的记录」这条规则不能把用户自己往回读的意图顶掉。
+   */
+  noteUserNav(targetChapter) {
+    this._userNavAt = Date.now();
+    this._posNavAt = Date.now();
+    this._navSeq = (this._navSeq || 0) + 1;
+    // 只认明确的章号：没有目标章就不写标记，免得把「当前章」记成一次跳转
+    if (!(targetChapter >= 0)) return;
+    try {
+      localStorage.setItem(this.navKey(), JSON.stringify({ chapterIndex: targetChapter | 0, ts: Date.now() }));
+    } catch (e) {}
+  },
 
   /** 写进度流水（环形，20 条），出问题时能看出是哪一步把位置写坏的 */
   _wlog(chIdx, block, src) {

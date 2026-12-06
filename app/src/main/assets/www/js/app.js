@@ -2,14 +2,14 @@
  * app.js — 主控制器：书架、导入、目录、设置、听书面板、路由
  */
 
-import { db, newId, storageInfo } from './db.js?v=1.56';
-import { settings, saveSettings } from './settings.js?v=1.56';
-import { parseFile } from './parser.js?v=1.56';
-import { reader } from './reader.js?v=1.56';
-import { pdfview } from './pdfview.js?v=1.56';
-import { ttsSupported, isNativeApp } from './tts.js?v=1.56';
-import { roleLabel, MALE_POOL, FEMALE_POOL } from './roles.js?v=1.56';
-import { baseOf, pitchOf, slotOf, PITCH_STEPS } from './rolebook.js?v=1.56';
+import { db, newId, storageInfo } from './db.js?v=1.57';
+import { settings, saveSettings } from './settings.js?v=1.57';
+import { parseFile } from './parser.js?v=1.57';
+import { reader } from './reader.js?v=1.57';
+import { pdfview } from './pdfview.js?v=1.57';
+import { ttsSupported, isNativeApp } from './tts.js?v=1.57';
+import { roleLabel, MALE_POOL, FEMALE_POOL } from './roles.js?v=1.57';
+import { baseOf, pitchOf, slotOf, PITCH_STEPS } from './rolebook.js?v=1.57';
 
 const $ = id => document.getElementById(id);
 const GRADS = [
@@ -525,8 +525,8 @@ const app = {
       const next = order[(order.indexOf(settings.theme) + 1) % order.length];
       this.setTheme(next);
     });
-    $('btn-next-chap').addEventListener('click', () => { reader.noteUserNav(); reader.loadChapter(reader.chapterIndex + 1, { toTop: true }); });
-    $('btn-prev-chap').addEventListener('click', () => { reader.noteUserNav(); reader.loadChapter(reader.chapterIndex - 1, { toTop: true }); });
+    $('btn-next-chap').addEventListener('click', () => { reader.noteUserNav(reader.chapterIndex + 1); reader.loadChapter(reader.chapterIndex + 1, { toTop: true }); });
+    $('btn-prev-chap').addEventListener('click', () => { reader.noteUserNav(reader.chapterIndex - 1); reader.loadChapter(reader.chapterIndex - 1, { toTop: true }); });
   },
 
   setTheme(t) {
@@ -571,7 +571,7 @@ const app = {
       d.dataset.idx = t.index;
       d.innerHTML = `<span class="cat-idx">${t.index + 1}</span><span class="cat-t">${escapeHtml(t.title)}</span>`;
       d.addEventListener('click', () => {
-        reader.noteUserNav();
+        reader.noteUserNav(t.index);
         reader.loadChapter(t.index, { toTop: true });
         this.closeSheets();
       });
