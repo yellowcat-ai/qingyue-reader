@@ -2,12 +2,12 @@
  * reader.js — 阅读器核心：章节渲染、进度记录与恢复、目录跳转、朗读联动
  */
 
-import { db, newId } from './db.js?v=1.59';
-import { settings, saveSettings } from './settings.js?v=1.59';
-import { splitSentences } from './parser.js?v=1.59';
-import { Speaker } from './tts.js?v=1.59';
-import { buildVoices } from './roles.js?v=1.59';
-import { roleBookOf } from './rolebook.js?v=1.59';
+import { db, newId } from './db.js?v=1.60';
+import { settings, saveSettings } from './settings.js?v=1.60';
+import { splitSentences } from './parser.js?v=1.60';
+import { Speaker } from './tts.js?v=1.60';
+import { buildVoices } from './roles.js?v=1.60';
+import { roleBookOf } from './rolebook.js?v=1.60';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -188,25 +188,70 @@ export const reader = {
     return p;
   },
 
-  /** 这次 scroll 是用户在读书吗？是则更新位置并返回 true */
+  /**
+   * 这次 scroll 是否代表「用户真的读到了别处」？是则更新位置并返回 true。
+   *
+   * v1.53 起不再依赖「手势时间窗」。旧实现要求 scroll 前后 1.2 秒内有 touchmove，
+   * 但安卓 WebView 的滚动跑在合成线程上：抬手后的惯性滚动（fling）完全可能
+   * 晚于 touchend 数秒才派发 scroll，那段位移一个字节都不记账——
+   * 用户读完停下，落盘的还是他起手时的位置。
+   *
+   * 现在改成「排除程序写入」，判据不依赖时序：
+   *   ① 程序刚赋过 scrollTop（回位/按住/换章归零）→ 紧随的 scroll 不算
+   *   ② 回位进行中 / 换章窗口中 → 位置由程序负责，不记账
+   *   ③ 内容高度变了（字体晚到、换字号、重排）→ 这一次位移不可信，只更新基准
+   * ③ 是关键：重排是唯一能凭空改变 scrollTop 的原因，而它必然改变 scrollHeight；
+   * 用户滚动绝不会改变 scrollHeight。这比猜手势可靠得多。
+   */
   _noteScroll() {
-    if (!this.book || !this.chapter) return false;
-    const top = this.el.scroll.scrollTop;
-    // 紧随我们自己赋值（回位/按住/换章归零）而来的 scroll，不是用户动作
+    if (!this.book || !this.chapter) { this._skip = 'no-book'; return false; }
+    const sc = this.el.scroll;
+    const top = sc.scrollTop;
+    // ① 紧随我们自己赋值（回位/按住/换章归零）而来的 scroll，不是用户动作。
+    //    差值在 8px 内即是那一笔；超过就说明用户在程序赋值之后又滚了，照常记账。
     if (this._progTop != null) {
-      if (Math.abs(top - this._progTop) <= 8) return false;
+      if (Math.abs(top - this._progTop) <= 8) { this._progTop = null; this._skip = 'prog-write'; return false; }
       this._progTop = null;
     }
-    // 前面没有手势：字体加载、行高变化、版面重排都会改 scrollTop，一律不采信
-    const gesture = this._gestureHeld || (this._gestureAt && Date.now() - this._gestureAt < 1200);
-    if (!gesture) return false;
-    if (this._restoring || this._loadingIndex != null) return false;
-    if (!this.hasLayout()) return false;
+    // ② 回位途中与换章窗口中，位置由程序决定。
+    //    但这两个标志可能因未捕获的异常卡住，卡住期间所有滚动都拒绝记账，
+    //    用户读完一整章进度还是章首——正是「每次都回本章开头」的形态。
+    //    这里加超时自检：标志超过合理时长仍未归位，就地解除。
+    if (this._restoring && this._restoreStartAt && Date.now() - this._restoreStartAt > 15000) {
+      this._restoring = false;
+      this._restoreDone = true;
+      this._diagPush('回位标志超时，强制解除');
+    }
+    if (this._loadingIndex != null && this._loadingAt && Date.now() - this._loadingAt > 10000) {
+      this._loadingIndex = null;
+      this._diagPush('换章标志超时，强制解除');
+    }
+    if (this._restoring || this._loadingIndex != null) { this._skip = 'restoring-or-loading'; return false; }
+    if (!this.hasLayout()) { this._skip = 'no-layout'; return false; }
+    // ③ 内容高度变化 = 版面重排（字体晚到、换字号、图片加载）。
+    //    用户滚动绝不会改变 scrollHeight，所以这一次只更新基准、不记账。
+    const h = sc.scrollHeight;
+    if (this._contentH != null && Math.abs(h - this._contentH) > 4) {
+      this._contentH = h;
+      this._skip = 'reflow-' + h;
+      return false;
+    }
+    this._contentH = h;
     const block = this.currentBlock(), ratio = this.currentRatio();
     const prev = this._pos;
+    // ④ 无手势时同章内大幅倒退，一律不采信。
+    //    能凭空把 scrollTop 变小的只有排版副作用。重排会派发两次 scroll，
+    //    第二次高度已经一致、③ 拦不住，只有这条挡得住——旧实现就是被它写成章首的。
+    //    用户自己往回读一定带手势（touchmove/wheel），不受影响。
+    if (!this._gestureHeld && prev && prev.chapterIndex === this.chapterIndex
+        && block < (prev.blockIndex || 0) - 5) {
+      this._skip = 'no-gesture-regress-' + block;
+      return false;
+    }
     // 没实质变化就不写盘：滚动事件很密，避免无谓的同步 IO
     if (prev && prev.chapterIndex === this.chapterIndex
-        && prev.blockIndex === block && Math.abs(prev.ratio - ratio) < 0.002) return false;
+        && prev.blockIndex === block && Math.abs(prev.ratio - ratio) < 0.002) { this._skip = 'same-' + block; return false; }
+    this._skip = 'ok-' + block;
     this._setPos(this.chapterIndex, block, ratio);
     return true;
   },
@@ -592,6 +637,7 @@ export const reader = {
     index = Math.max(0, Math.min(index, this.titles.length - 1));
     this.chapterIndex = index;
     this._loadingIndex = index;          // 到新章数据取回为止，禁止写进度
+    this._loadingAt = Date.now();        // 配合 _noteScroll 的超时自检
     this._hold = null;
     clearInterval(this._holdTimer);
     this._holdTimer = null;
@@ -650,6 +696,9 @@ export const reader = {
 
     this.el.scroll.scrollTop = 0;
     this._progTop = 0;               // 这次归零是程序做的，紧随的 scroll 不算用户读数
+    // 记下新章刚渲染完的内容高度。字体/图片晚到还会再变，那一次 scroll 会被
+    // _noteScroll 判成「重排」跳过——只跳一次，换来的是不会把重排的 0 写进进度。
+    this._contentH = this.el.scroll.scrollHeight;
     this.page = 0;
     this._userScrolled = false;
     // 多列翻页的 translateX 是「绝对页码」，不会随章节内容自动归零：
@@ -725,6 +774,7 @@ export const reader = {
     // 否则它会把新章的位置顶到旧章的目标上（表现为"跳章后位置乱跑"）。
     const seq = this._restoreSeq = (this._restoreSeq || 0) + 1;
     this._restoring = true;
+    this._restoreStartAt = Date.now();   // 配合 _noteScroll 的超时自检
     let ok = false;
 
     if (pm) {
@@ -756,7 +806,15 @@ export const reader = {
         requestAnimationFrame(() => { this.el.content.style.transition = ''; });
       }
     } else {
-      ok = await this._scrollRestore(sc, block, ratio, seq);
+      // 回位过程若抛异常，必须让 _restoring 归位：这个标志一旦卡在 true，
+      // 之后每一次触摸滚动都会被判成「回位途中」而拒绝记账，
+      // 用户读完一整章都不会更新进度——表现就是「每次都回到本章开头」。
+      try {
+        ok = await this._scrollRestore(sc, block, ratio, seq);
+      } catch (e) {
+        ok = false;
+        this._diagPush('回位异常 ' + (e && e.message ? e.message : e));
+      }
     }
 
     if (seq !== this._restoreSeq) { this._restoring = false; return; }
@@ -962,9 +1020,11 @@ export const reader = {
     try { wlog = JSON.parse(localStorage.getItem('nr.wlog') || '[]'); } catch (e) {}
     const sc = this.el.scroll;
     const lines = [
-      '【阅读位置诊断 v1.31】',
+      '【阅读位置诊断 v1.32】',
       '书: ' + (this.book ? this.book.title : '-'),
       '当前: 第' + (this.chapterIndex + 1) + '章 block=' + this.currentBlock(),
+      '最后一次滚动判定: ' + (this._skip || '-')
+        + '（ok-N 已记账；其余为被拦原因）',
       '可信位置: ' + (this._pos ? JSON.stringify(this._pos) : '无')
         + ' 已落盘: ' + (this._saved ? JSON.stringify(this._saved) : '无'),
       '滚动: top=' + Math.round(sc.scrollTop) + ' / max=' + Math.round(sc.scrollHeight - sc.clientHeight),
@@ -1161,12 +1221,23 @@ export const reader = {
     if (!this.book || !this.chapter) return;
     // 正在打开书 / 换章：this.chapter 还是旧章（甚至旧书）的内容
     if (this._busyDepth > 0) return;
+    // 换章 / 回位标志若卡在 true，保存会被永久挡住。超时就地解除（同 _noteScroll）。
+    if (this._loadingIndex != null && this._loadingAt && Date.now() - this._loadingAt > 10000) {
+      this._loadingIndex = null;
+      this._diagPush('换章标志超时(保存侧)，强制解除');
+    }
     if (this._loadingIndex != null) return;
     // 双保险：章节对象与当前显示的章/书对不上，一律不写
     if (this.chapter.bookId && this.book.id && this.chapter.bookId !== this.book.id) return;
     if (this.chapter.index != null && this.chapter.index !== this.chapterIndex) return;
     // 回位还在跑：不主动存（强制存照存——写的是目标位置，不会错）
-    if (this._restoring && !force) return;
+    if (this._restoring && !force) {
+      if (Date.now() - (this._restoreStartAt || 0) > 15000) {
+        this._restoring = false;
+        this._restoreDone = true;
+        this._diagPush('回位标志超时(保存侧)，强制解除');
+      } else return;
+    }
 
     const at = this._pos;
     if (!at) return;
