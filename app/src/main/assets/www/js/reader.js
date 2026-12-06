@@ -2,12 +2,12 @@
  * reader.js — 阅读器核心：章节渲染、进度记录与恢复、目录跳转、朗读联动
  */
 
-import { db, newId } from './db.js?v=1.55';
-import { settings, saveSettings } from './settings.js?v=1.55';
-import { splitSentences } from './parser.js?v=1.55';
-import { Speaker } from './tts.js?v=1.55';
-import { buildVoices } from './roles.js?v=1.55';
-import { roleBookOf } from './rolebook.js?v=1.55';
+import { db, newId } from './db.js?v=1.56';
+import { settings, saveSettings } from './settings.js?v=1.56';
+import { splitSentences } from './parser.js?v=1.56';
+import { Speaker } from './tts.js?v=1.56';
+import { buildVoices } from './roles.js?v=1.56';
+import { roleBookOf } from './rolebook.js?v=1.56';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -188,13 +188,15 @@ export const reader = {
     const dbTs = (book && book.lastReadAt) || 0;
     let ls = null;
     try { ls = JSON.parse(localStorage.getItem('nr.pos.' + book.id) || 'null'); } catch (e) {}
-    // 库里存的是「章首」而本地备份停在同章更靠后的句子：说明库被假位置（0,0）覆盖过，
-    // 备份才是真的。重置进度会 clearPos，所以这里不会把用户的主动重置顶回来。
-    const dbAtHead = !(p.blockIndex > 0) && !(p.ratio > 0.02);
-    const lsAhead = ls && (ls.chapterIndex > (p.chapterIndex || 0)
-      || (ls.chapterIndex === (p.chapterIndex || 0) && (ls.blockIndex || 0) > 3));
-    if (lsAhead && dbAtHead) {
-      this._diagPush('库里是章首，用本地备份 第' + (ls.chapterIndex + 1) + '章 block=' + (ls.blockIndex || 0));
+    // 本地备份比库里更靠后：说明库被写坏过（或写库失败），以备份为准。
+    // 用户主动回读时库与备份是同一笔写下去的，两边一致，不会命中这个分支。
+    // 这条不要求库恰好是严格的 0,0——「第 1 章第 5 句」这种半坏状态同样要救回来。
+    const lsAhead = ls && (
+      (ls.chapterIndex || 0) > (p.chapterIndex || 0)
+      || ((ls.chapterIndex || 0) === (p.chapterIndex || 0)
+        && ((ls.blockIndex || 0) > (p.blockIndex || 0) + 3 || (ls.ratio || 0) > (p.ratio || 0) + 0.05)));
+    if (lsAhead) {
+      this._diagPush('备份比库靠后，用备份 第' + ((ls.chapterIndex || 0) + 1) + '章 block=' + (ls.blockIndex || 0));
       return ls;
     }
     if (ls && ls.ts > dbTs + 500) {
@@ -222,8 +224,36 @@ export const reader = {
   },
 
   /* ---------------- 打开书籍 ---------------- */
+  /**
+   * 打开书 / 换章期间禁止写进度。
+   * 这段时间里 this.chapter 还是「上一章（甚至是上一本书）」的内容，
+   * 一旦被 visibilitychange、切后台、滚动防抖撞上，就会拿旧章节的数据
+   * 去写新书/新章的进度——表现就是「某次进去是第 1 章开头，再进才对」。
+   */
+  _enterBusy() { this._busyDepth = (this._busyDepth || 0) + 1; },
+  _exitBusy() { this._busyDepth = Math.max(0, (this._busyDepth || 0) - 1); },
+
+  /** 章节列表是否读全了（book.chapterCount 是导入时写入的真实章数） */
+  _titlesIncomplete(book) {
+    const expect = (book && book.chapterCount) || 0;
+    if (!expect) return this.titles.length === 0;
+    return this.titles.length < expect;
+  },
+
   async open(book) {
     this.book = book;
+    this._enterBusy();
+    try {
+      return await this._open(book);
+    } finally {
+      this._exitBusy();
+    }
+  },
+
+  async _open(book) {
+    // 上一本的回位/按住状态全部作废，否则会按旧目标把新书顶到别处
+    this.cancelRestore();
+    const navSeq0 = this._navSeq || 0;
     // 换书时上一本还在朗读：声音会继续念旧书，页面却已经是新书，停下来更符合预期。
     // nativeState() 已按 bookId 过滤——同书重进会返回状态，不会被误停。
     if (this.speaker && this.speaker.playing) {
@@ -231,7 +261,19 @@ export const reader = {
       if (!same) this.speaker.stop();
     }
     this.titles = await db.getTitles(book.id);
+    // IndexedDB 游标遍历可能被并发写事务（写进度/写章节）截断，只读到前几章。
+    // 这时下面 Math.min(idx, titles.length-1) 会把「第 172 章」夹成第 1 章——
+    // 用户看到的就是「某次进去是第 1 章开头，再进才对」。所以按 chapterCount 校验并重读。
+    for (let r = 0; r < 3 && this._titlesIncomplete(book); r++) {
+      this._diagPush('章节列表不完整 ' + this.titles.length + '/' + (book.chapterCount || '?') + '，重读');
+      await new Promise(res => setTimeout(res, 120 * (r + 1)));
+      this.titles = await db.getTitles(book.id);
+    }
     if (!this.titles.length) { this.toast('这本书没有章节数据'); return false; }
+    if (this._titlesIncomplete(book)) {
+      this._diagPush('章节列表仍不完整：' + this.titles.length + '/' + (book.chapterCount || '?'));
+      this.toast('章节数据没读全，请退出重进一次');
+    }
     this.charsBefore = [0];
     let acc = 0;
     for (const t of this.titles) { acc += t.len || 0; this.charsBefore.push(acc); }
@@ -239,7 +281,12 @@ export const reader = {
     this.el.bookName.textContent = book.title;
     this.applyStyle();
     const p = this.readPos(book);
-    let idx = Math.min(Math.max(0, p.chapterIndex || 0), this.titles.length - 1);
+    const wantIdx = Math.max(0, p.chapterIndex || 0);
+    let idx = Math.min(wantIdx, this.titles.length - 1);
+    // 被夹回小章号就是「一进去是第 1 章」的直接原因，必须留痕，不能静默
+    if (idx !== wantIdx) {
+      this._diagPush('位置章号 ' + (wantIdx + 1) + ' 超出已读章数 ' + this.titles.length + '，已夹到 ' + (idx + 1));
+    }
     let rblock = p.blockIndex || 0;
     let rratio = p.ratio || 0;
     this._baseChapter = idx;
@@ -268,12 +315,19 @@ export const reader = {
       }
     }
 
-    // 目录/上一章被点得比 open() 的异变加载还快时，别用旧位置把它覆盖回去
-    if (this._userNavAt && Date.now() - this._userNavAt < 5000 && this.chapterIndex !== idx) {
-      this._diagPush('open 被用户跳章抢先，保留第' + (this.chapterIndex + 1) + '章');
+    // 本次 open 的 await 期间用户自己去点了目录/上一章：那次跳章优先，别再覆盖回去。
+    // 判断用「调用序号」而不是时间窗口——时间窗口在换书时会误伤（chapterIndex 还是上一本的章号）。
+    if ((this._navSeq || 0) !== navSeq0) {
+      this._diagPush('open 期间用户已跳章，保留第' + (this.chapterIndex + 1) + '章');
       return true;
     }
     await this.loadChapter(idx, { block: rblock, ratio: rratio, restore: true });
+    // 兜底：章节读取偶发失败时 loadChapter 会静默返回，页面停在上一屏，
+    // 用户看到的就是「进去是第 1 章开头，再进才对」。这里校验并补一次。
+    if (this.chapterIndex !== idx || !this.chapter || this.chapter.index !== idx) {
+      this._diagPush('首次加载未落到第' + (idx + 1) + '章，补一次');
+      await this.loadChapter(idx, { block: rblock, ratio: rratio, restore: true });
+    }
 
     if (live) {
       // 把高亮和播放状态接上，避免页面显示第一句而声音在读别处
@@ -391,6 +445,7 @@ export const reader = {
     if (!opt.auto && this.speaker && this.speaker.playing) this.speaker.stop();
     index = Math.max(0, Math.min(index, this.titles.length - 1));
     this.chapterIndex = index;
+    this._loadingIndex = index;          // 到新章数据取回为止，禁止写进度
     this._hold = null;
     clearInterval(this._holdTimer);
     this._holdTimer = null;
@@ -401,9 +456,21 @@ export const reader = {
     // 否则会被算成「新章第 2 页」——用户看到的就是第 1 页被跳过。
     this._navLockUntil = Date.now() + 400;
 
-    const ch = await db.getChapter(this.book.id, index);
-    if (!ch) { this._navLockUntil = 0; return; }
+    let ch = await db.getChapter(this.book.id, index);
+    // IndexedDB 偶发空读（冷启动/事务抢占）：再试两次，别让页面停在上一屏
+    for (let r = 0; !ch && r < 2; r++) {
+      await new Promise(res => setTimeout(res, 120));
+      ch = await db.getChapter(this.book.id, index);
+    }
+    if (!ch) {
+      this._loadingIndex = null;
+      this._navLockUntil = 0;
+      this._diagPush('章节读取失败：第' + (index + 1) + '章');
+      this.toast('章节读取失败，可再点一次进入');
+      return;
+    }
     this.chapter = ch;
+    this._loadingIndex = null;           // 新章数据到手，恢复正常保存
     this.sentences = [];
     this.spans = [];
 
@@ -881,6 +948,14 @@ export const reader = {
 
   async saveProgress(force) {
     if (!this.book || !this.chapter) return;
+    // 正在打开书 / 换章：this.chapter 还是旧章（甚至旧书）的内容，
+    // 这期间写进度会用错数据，把真实位置覆盖成「第 1 章开头」
+    if (this._busyDepth > 0) return;
+    // 换章窗口中 this.chapter 还是旧章：等新章数据到手才允许写
+    if (this._loadingIndex != null) return;
+    // 双保险：章节对象与当前显示的章/书对不上，一律不写
+    if (this.chapter.bookId && this.book.id && this.chapter.bookId !== this.book.id) return;
+    if (this.chapter.index != null && this.chapter.index !== this.chapterIndex) return;
     // 正在回位的过程中不要存，否则会把刚恢复的位置写回 0
     if (this._restoring && !force) return;
 
@@ -991,7 +1066,7 @@ export const reader = {
   },
 
   /** 用户主动跳章（目录、上一章/下一章）：短时间内允许进度“往回跳” */
-  noteUserNav() { this._userNavAt = Date.now(); },
+  noteUserNav() { this._userNavAt = Date.now(); this._navSeq = (this._navSeq || 0) + 1; },
 
   /** 写进度流水（环形，20 条），出问题时能看出是哪一步把位置写坏的 */
   _wlog(chIdx, block, src) {
