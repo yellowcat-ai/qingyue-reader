@@ -181,6 +181,45 @@ const app = {
 
     // 安卓 APP 环境适配：返回键接管、隐藏「添加到桌面」引导
     this.setupNativeHooks();
+    // 启动静默检查更新：有新版本只在「关于」里标一下 + 轻提示，失败完全静默
+    if (isNativeApp()) setTimeout(() => this.checkUpdate(true), 1500);
+  },
+
+  /* ================= 检查更新 ================= */
+  checkUpdate(silent) {
+    if (!isNativeApp() || !window.AndroidUpdate || !window.AndroidUpdate.checkUpdate) return;
+    const box = $('update-box');
+    if (box) box.hidden = false;
+    const btn = $('btn-check-update');
+    if (!silent && btn) { btn.textContent = '检查中…'; btn.disabled = true; }
+    if (silent) {
+      $('update-title').textContent = '检查更新';
+      $('update-detail').textContent = '';
+    }
+    window.__updateResult = res => {
+      if (btn) { btn.disabled = false; }
+      if (!res || !res.ok) {
+        if (!silent) { $('update-title').textContent = '检查失败'; $('update-detail').textContent = '请检查网络后重试'; }
+        return;
+      }
+      if (res.hasUpdate) {
+        $('update-title').textContent = '发现新版本 v' + res.remote;
+        $('update-detail').textContent = (res.name || '点击查看更新说明').replace(/^轻阅\s*/, '');
+        if (btn) { btn.textContent = '前往下载'; btn.onclick = () => {
+          try { window.AndroidUpdate.openReleasePage(res.page); } catch (e) { this.toast('打开失败，请到 GitHub Releases 下载'); }
+        }; }
+        if (silent) this.toast('发现新版本 v' + res.remote + '，可在「关于」里下载');
+      } else {
+        $('update-title').textContent = '已是最新版本';
+        $('update-detail').textContent = '当前 v' + (res.local || '?');
+        if (btn) btn.textContent = '检查更新';
+      }
+    };
+    try { window.AndroidUpdate.checkUpdate(); }
+    catch (e) {
+      if (btn) btn.disabled = false;
+      if (!silent) { $('update-title').textContent = '检查失败'; $('update-detail').textContent = '当前环境不支持检查更新'; }
+    }
   },
 
   setupNativeHooks() {
@@ -1048,8 +1087,13 @@ const app = {
   bindNav() {
     $('btn-about').addEventListener('click', async () => {
       $('about-storage').textContent = await storageInfo();
+      // 从没检查过就主动查一次，让用户点进「关于」时一定能看到更新状态
+      if (isNativeApp() && $('update-title').textContent === '检查更新') {
+        this.checkUpdate(true);
+      }
       this.openSheet('sheet-about');
     });
+    $('btn-check-update').addEventListener('click', () => this.checkUpdate(false));
     $('btn-sort').addEventListener('click', () => {
       const order = ['recent', 'title', 'added'];
       saveSettings({ sortBy: order[(order.indexOf(settings.sortBy) + 1) % order.length] });

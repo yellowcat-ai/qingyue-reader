@@ -487,6 +487,7 @@ public class MainActivity extends ComponentActivity {
         nativeTTS = new NativeTTS(this, webView);
         webView.addJavascriptInterface(nativeTTS, "AndroidTTS");
         webView.addJavascriptInterface(fileBridge, "AndroidFile");
+        webView.addJavascriptInterface(new UpdateBridge(this, webView), "AndroidUpdate");
 
         // 一律重新加载入口页。
         // 不用 restoreState 的原因：渲染进程被系统回收后，保存的 WebView 状态对应的进程已不存在，
