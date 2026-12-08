@@ -230,6 +230,76 @@ public class NativeTTS {
     private volatile int qLastNotified = -1;
     private volatile long qLastAdvanceAt = 0;    // 上次真正推进句子/章节的时间
 
+    /* ---------- 音频焦点（v1.56） ----------
+     * v1.55 及以前从不请求音频焦点，处于系统音频契约之外。通知提示音 / 来电 /
+     * 语音助手一出现，播放器被系统暂停或静音，但 onCompletion 不会回调；
+     * 队列的唯一推进依据就是那个回调，于是整条朗读僵死，只能等 120 秒看门狗。
+     * 用户看到的现象就是「来个通知，听书就断了」。
+     *
+     * 现在：焦点被占 → 暂停播放器（不释放，保留位置）；GAIN → 原地续播。
+     * qFocusPaused 与用户主动 qPaused 分开记，互不覆盖。
+     */
+    private AudioFocusHelper focus;
+    private volatile boolean qFocusPaused = false;
+    private volatile int qFocusResumeAt = -1;    // 被打断时「下一单元」的起点，−1 表示原地续播即可
+    /** 当前单元走哪条路：edge / baidu / sys。系统 TTS 自带焦点管理，不交给本类接管 */
+    private volatile String qCurEngine = "edge";
+
+    /** 焦点变化：暂停 / 原地续播 / 永久丢失 */
+    private final AudioFocusHelper.Listener focusListener = new AudioFocusHelper.Listener() {
+        @Override public void onFocusPause() {
+            main.post(() -> {
+                if (!qPlaying || qPaused || qFocusPaused) return;
+                // 系统 TTS 由引擎自己管焦点；我们介入会和它互相抢，反而卡死
+                if ("sys".equals(qCurEngine)) return;
+                qFocusPaused = true;
+                qLastAdvanceAt = System.currentTimeMillis();   // 冻结看门狗判据
+                try { edge.pauseCurrent(); } catch (Throwable ignore) { }
+                try { if (baidu != null) baidu.pauseCurrent(); } catch (Throwable ignore) { }
+                notifyProgress(true);
+                Log.i(TAG, "焦点被占，朗读暂停在当前句，等提示音结束自动续");
+            });
+        }
+
+        @Override public void onFocusResume() {
+            main.post(() -> {
+                if (!qPlaying || qPaused || !qFocusPaused) return;
+                qFocusPaused = false;
+                qLastAdvanceAt = System.currentTimeMillis();
+                boolean resumed = false;
+                try { resumed = edge.resumeCurrent(); } catch (Throwable ignore) { }
+                if (!resumed) {
+                    try { resumed = baidu != null && baidu.resumeCurrent(); } catch (Throwable ignore) { }
+                }
+                if (!resumed) {
+                    // 打断发生在合成/准备阶段，当前没有可续播的播放器：重起该单元
+                    int at = qFocusResumeAt >= 0 ? qFocusResumeAt : qIndex;
+                    qFocusResumeAt = -1;
+                    if (!queue.isEmpty()) playAt(Math.max(0, Math.min(at, queue.size() - 1)));
+                } else {
+                    qFocusResumeAt = -1;
+                }
+                notifyProgress(true);
+                Log.i(TAG, "焦点恢复，续播 " + (resumed ? "原地" : "重起单元"));
+            });
+        }
+
+        @Override public void onFocusLoss() {
+            // 永久丢失（另一个媒体应用开始播放）：暂停但保留队列与位置
+            main.post(() -> {
+                if (!qPlaying || qPaused) return;
+                qFocusPaused = false;
+                qFocusResumeAt = -1;
+                qPaused = true;
+                qToken++;
+                stopPlaybackInternal();
+                saveQueuePos(true);
+                notifyProgress(true);
+                evalJs("window.__ttsNoisyPause&&window.__ttsNoisyPause()");
+            });
+        }
+    };
+
     /**
      * 卡死自恢复：锁屏 / Doze 时联网合成偶发无响应，回调永远不来，队列就僵在当前句。
      * 每 20 秒检查一次，超过 120 秒没有任何推进就重读当前句。
@@ -237,6 +307,12 @@ public class NativeTTS {
     private final Runnable qWatchdog = new Runnable() {
         @Override public void run() {
             if (!qPlaying) return;
+            // 焦点被其他应用占着：「没有推进」是预期状态，不是卡死，别误判重读
+            if (qFocusPaused) {
+                qLastAdvanceAt = System.currentTimeMillis();
+                main.postDelayed(this, 20_000);
+                return;
+            }
             if (!qPaused && qLastAdvanceAt > 0
                     && System.currentTimeMillis() - qLastAdvanceAt > 120_000L) {
                 Log.w(TAG, "watchdog: 队列停滞超过 120s，重读当前句");
@@ -258,6 +334,7 @@ public class NativeTTS {
         this.activity = activity;
         this.webView = webView;
         this.appContext = activity.getApplicationContext();
+        focus = new AudioFocusHelper(this.appContext);
         edge = new EdgeTtsEngine(this.appContext);
         // 网速持续低于音频码率时告知网页层，由前端提示改用离线音色
         edge.setOnSlowNetwork(() -> fire("slownet", ""));
@@ -1082,6 +1159,10 @@ public class NativeTTS {
 
         Log.i(TAG, "queue start: ch" + qChapter + " " + queue.size() + " 句, from " + qIndex
                 + ", 预排 " + qPending.size() + " 章");
+        // 进入音频焦点契约（v1.56）：提示音/来电时可控暂停，结束后自动续播
+        qFocusPaused = false;
+        qFocusResumeAt = -1;
+        if (focus != null) focus.request(focusListener);
         notifyProgress(true);
         playAt(qIndex);
     }
@@ -1234,6 +1315,11 @@ public class NativeTTS {
 
     private void playAt(final int i) {
         if (!qPlaying || qPaused) return;
+        // 焦点被占时不往下推进：否则会一路静音「念」到章末，高亮和位置全乱
+        if (qFocusPaused) {
+            qFocusResumeAt = Math.max(0, Math.min(i, Math.max(0, queue.size() - 1)));
+            return;
+        }
         if (i >= queue.size()) { advanceChapter(); return; }
 
         final int token = ++qToken;
@@ -1244,6 +1330,9 @@ public class NativeTTS {
         final String forced = qForceVoiceOnce;
         qForceVoiceOnce = null;
         final String vid = forced != null ? forced : voiceAtIn(qVoice, i);
+        // 当前单元走哪条合成路径：系统 TTS 自带焦点管理，不能被上面的焦点逻辑接管
+        qCurEngine = vid != null && vid.startsWith("edge:") ? "edge"
+                : (vid != null && vid.startsWith("baidu:") ? "baidu" : "sys");
         // 下一个单元也一并交给原生层提前 prepare，播完直接接棒（跨章不接，跨章要整段换队列）
         final int nextEnd = end < queue.size() ? Math.min(unitEnd(end), queue.size()) : end;
         String nt = nextEnd > end ? unitTextIn(queue, end, nextEnd) : null;
@@ -1284,6 +1373,12 @@ public class NativeTTS {
                     qErrStreak = 0;
                     qErrSent = 0;
                     if (end - 1 > qIndex) qIndex = end - 1;   // 整个单元念完，进度落到末句
+                    // 焦点还在别人手里：停在单元边界等 GAIN，不静音往前推
+                    if (qFocusPaused) {
+                        qFocusResumeAt = Math.min(end, queue.size());
+                        notifyProgress(true);
+                        return;
+                    }
                     // 上一段快念完了，下一段（多半已准备就绪）几乎可以立刻接上，不留空窗
                     main.post(() -> { if (token == qToken) playAt(end); });
                 } else {
@@ -1367,6 +1462,9 @@ public class NativeTTS {
     private void finishQueue() {
         qPlaying = false;
         qPaused = false;
+        qFocusPaused = false;
+        qFocusResumeAt = -1;
+        if (focus != null) focus.abandon();     // 读完交还焦点，不挡其他应用出声
         qPending.clear();
         main.removeCallbacks(qMoreWait);
         main.removeCallbacks(qWatchdog);
@@ -1384,14 +1482,20 @@ public class NativeTTS {
         if (!force && idx == qLastNotified) return;
         qLastNotified = idx;
         qLastAdvanceAt = System.currentTimeMillis();
-        final boolean playing = qPlaying && !qPaused;
+        final boolean playing = qPlaying && !qPaused && !qFocusPaused;
         if (qPlaying) {
             try {
                 String head = qBook.isEmpty() ? (qTitle.isEmpty() ? "轻阅" : qTitle)
                         : (qTitle.isEmpty() ? qBook : qBook + " · " + qTitle);
-                String line = playing
-                        ? "正在朗读 " + (idx + 1) + "/" + total
-                        : "已暂停 " + (idx + 1) + "/" + total;
+                String line;
+                if (playing) {
+                    line = "正在朗读 " + (idx + 1) + "/" + total;
+                } else if (qFocusPaused) {
+                    // 用户明确知道是被打断、会自己接回来，就不会以为「坏了」
+                    line = "被其他应用打断，稍后自动继续 " + (idx + 1) + "/" + total;
+                } else {
+                    line = "已暂停 " + (idx + 1) + "/" + total;
+                }
                 PlaybackService.update(appContext, head, line, playing);
             } catch (Throwable ignore) { }
         }
@@ -1409,6 +1513,9 @@ public class NativeTTS {
         main.post(() -> {
             if (!qPlaying || qPaused) return;
             qPaused = true;
+            qFocusPaused = false;
+            qFocusResumeAt = -1;
+            if (focus != null) focus.abandon();     // 用户主动暂停：交还焦点，别挡别人出声
             qToken++;
             stopPlaybackInternal();
             notifyProgress(true);
@@ -1425,6 +1532,9 @@ public class NativeTTS {
         main.post(() -> {
             if (!qPlaying || qPaused) return;
             qPaused = true;
+            qFocusPaused = false;
+            qFocusResumeAt = -1;
+            if (focus != null) focus.abandon();
             qToken++;                       // 让在途的合成 / 播放回调全部作废
             stopPlaybackInternal();
             saveQueuePos(true);             // 立刻落盘，避免暂停位置丢失
@@ -1438,6 +1548,9 @@ public class NativeTTS {
         main.post(() -> {
             if (!qPlaying) return;
             qPaused = false;
+            qFocusPaused = false;
+            qFocusResumeAt = -1;
+            if (focus != null) focus.request(focusListener);   // 恢复朗读：重新进入焦点契约
             notifyProgress(true);
             playAt(qIndex);
         });
@@ -1457,6 +1570,9 @@ public class NativeTTS {
             if (!qPlaying && queue.isEmpty()) return;
             qPlaying = false;
             qPaused = false;
+            qFocusPaused = false;
+            qFocusResumeAt = -1;
+            if (focus != null) focus.abandon();
             qToken++;
             qErrStreak = 0;
             qTimerEndAt = 0;
@@ -1538,6 +1654,9 @@ public class NativeTTS {
             JSONObject o = new JSONObject();
             o.put("playing", qPlaying);
             o.put("paused", qPaused);
+            // 焦点诊断（v1.56）：focusPaused = 被提示音/来电打断中；focusHeld = 是否持有音频焦点
+            o.put("focusPaused", qFocusPaused);
+            o.put("focusHeld", focus != null && focus.isHeld());
             o.put("index", qIndex);
             o.put("total", queue.size());
             o.put("chapter", qChapter);

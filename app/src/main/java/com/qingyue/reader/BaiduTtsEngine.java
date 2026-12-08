@@ -78,6 +78,9 @@ public class BaiduTtsEngine {
     private volatile boolean stopRequested = false;
     private volatile String lastError = "";
 
+    /** 焦点被其他应用暂占：只 prepare 不出声，等 GAIN 由 resumeCurrent() 续播（v1.56） */
+    private volatile boolean muted = false;
+
     /* ---- 段间无缝接棒 ---- */
     private volatile MediaPlayer nxt;
     private volatile File nxtFile;
@@ -320,7 +323,7 @@ public class BaiduTtsEngine {
                 setupPlayer(p, f);
                 attach(p, f, cb, my);
                 p.prepare();
-                p.start();
+                startOrHold(p);
                 notifyStart(p, cb);
             } catch (Throwable t) {
                 lastError = "play:" + t;
@@ -348,7 +351,7 @@ public class BaiduTtsEngine {
                 player = p;
                 playerGen = my;
                 attach(p, pf, cb, my);
-                p.start();
+                startOrHold(p);
                 notifyStart(p, cb);
             } catch (Throwable t) {
                 lastError = "play2:" + t;
@@ -429,6 +432,51 @@ public class BaiduTtsEngine {
         });
     }
 
+    /** 焦点被占时只 prepare 不出声；等 resumeCurrent() 再 start */
+    private void startOrHold(MediaPlayer p) throws Exception {
+        if (muted) {
+            Log.i(TAG, "焦点被占，本段只准备不发声");
+            return;
+        }
+        p.start();
+    }
+
+    /** 焦点被其他应用暂占：暂停当前播放器但不释放，恢复时原地续播 */
+    public void pauseCurrent() {
+        muted = true;
+        main.post(() -> {
+            try {
+                MediaPlayer p = player;
+                if (p != null && p.isPlaying()) p.pause();
+            } catch (Throwable t) {
+                Log.w(TAG, "pauseCurrent: " + t);
+            }
+        });
+    }
+
+    /**
+     * 焦点回来：从暂停处续播。
+     *
+     * @return true = 已续播；false = 没有可续播的播放器，上层需重新起当前单元
+     */
+    public boolean resumeCurrent() {
+        muted = false;
+        final boolean[] ok = { false };
+        Runnable r = () -> {
+            try {
+                MediaPlayer p = player;
+                if (p != null && playerGen == seq.get()) {
+                    p.start();
+                    ok[0] = true;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "resumeCurrent: " + t);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run(); else main.post(r);
+        return ok[0];
+    }
+
     private void notifyStart(MediaPlayer p, Callback cb) {
         long dur = 0;
         try { dur = p.getDuration(); } catch (Throwable ignore) { }
@@ -458,6 +506,7 @@ public class BaiduTtsEngine {
     public void stop() {
         seq.incrementAndGet();
         stopRequested = true;
+        muted = false;                      // 新会话不继承「静音待命」
         main.post(() -> {
             release();
             releaseNxt();       // 预热中的那段播放器也要放掉，文件保留

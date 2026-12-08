@@ -141,6 +141,15 @@ public class EdgeTtsEngine {
     private volatile MediaPlayer player;
     private volatile int playerGen = -1;
 
+    /**
+     * 焦点被其他应用暂占（v1.56）。
+     *
+     * 为 true 时播放器照常 prepare，但**不 start**——音频已就绪却不出声，
+     * 等焦点回来由 resumeCurrent() 原地 start。这样「合成中/准备中」被通知音打断，
+     * 恢复后也不会漏掉这一句，更不会静音推进队列。
+     */
+    private volatile boolean muted = false;
+
     /* ---- 句间无缝接续（v1.29）----
      * 逐句播放时，每句都要 new MediaPlayer → setDataSource → prepare → start，
      * 本地 mp3 的 prepare 也要几十到两百毫秒，加上把上一句 stop/release 的时间，
@@ -757,7 +766,7 @@ public class EdgeTtsEngine {
                 setupPlayer(p, f);
                 attachListeners(p, f, j);
                 p.prepare();
-                p.start();
+                startOrHold(p);
                 notifyStart(p, j);
             } catch (Throwable t) {
                 lastError = "play:" + t;
@@ -785,7 +794,7 @@ public class EdgeTtsEngine {
                 player = p;
                 playerGen = j.my;
                 attachListeners(p, pf, j);
-                p.start();
+                startOrHold(p);
                 notifyStart(p, j);
             } catch (Throwable t) {
                 lastError = "play2:" + t;
@@ -853,6 +862,60 @@ public class EdgeTtsEngine {
         if (p != null) releaseOne(p);          // 文件是磁盘缓存，不删
     }
 
+    /** 焦点被占时只 prepare 不出声；等 resumeCurrent() 再 start */
+    private void startOrHold(MediaPlayer p) throws Exception {
+        if (muted) {
+            Log.i(TAG, "焦点被占，本段只准备不发声，等 GAIN 续播");
+            return;
+        }
+        p.start();
+    }
+
+    /**
+     * 焦点被其他应用暂占（通知提示音 / 来电）：暂停当前播放器，但**不释放**。
+     * 释放了就回不到原位置，只能重念整段；暂停后 start 可以精确续上。
+     */
+    public void pauseCurrent() {
+        muted = true;
+        main.post(() -> {
+            try {
+                MediaPlayer p = player;
+                if (p != null && p.isPlaying()) {
+                    p.pause();
+                    Log.i(TAG, "焦点丢失，已暂停当前段");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "pauseCurrent: " + t);
+            }
+        });
+    }
+
+    /**
+     * 焦点回来：从暂停处续播。
+     *
+     * @return true  = 已续播（含「只 prepare 未 start」的那一段）
+     *         false = 当前没有可续播的播放器（合成中途被打断 / 已播完），
+     *                 上层应重新起当前朗读单元
+     */
+    public boolean resumeCurrent() {
+        muted = false;
+        final boolean[] ok = { false };
+        Runnable r = () -> {
+            try {
+                MediaPlayer p = player;
+                if (p != null && playerGen == seq.get()) {
+                    p.start();
+                    ok[0] = true;
+                    Log.i(TAG, "焦点恢复，原地续播");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "resumeCurrent: " + t);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run(); else main.post(r);
+        return ok[0];
+    }
+
     /** 起播回调（带真实音频时长），供上层按时间轴推进合并朗读的高亮 */
     private void notifyStart(MediaPlayer p, Job j) {
         long dur = 0;
@@ -886,6 +949,7 @@ public class EdgeTtsEngine {
     public void stop() {
         seq.incrementAndGet();
         stopRequested = true;
+        muted = false;                       // 新会话不继承上一轮的「静音待命」
         final WebSocket old = ws;
         ws = null;
         try { if (old != null) old.close(1000, "stop"); } catch (Exception ignore) {}
