@@ -2,14 +2,14 @@
  * app.js — 主控制器：书架、导入、目录、设置、听书面板、路由
  */
 
-import { db, newId, storageInfo } from './db.js?v=1.68';
-import { settings, saveSettings } from './settings.js?v=1.68';
-import { parseFile } from './parser.js?v=1.68';
-import { reader } from './reader.js?v=1.68';
-import { pdfview } from './pdfview.js?v=1.68';
-import { ttsSupported, isNativeApp } from './tts.js?v=1.68';
-import { roleLabel, MALE_POOL, FEMALE_POOL, FEMALE_DIALECT_POOL } from './roles.js?v=1.68';
-import { baseOf, pitchOf, slotOf, PITCH_STEPS } from './rolebook.js?v=1.68';
+import { db, newId, storageInfo } from './db.js?v=1.69';
+import { settings, saveSettings } from './settings.js?v=1.69';
+import { parseFile } from './parser.js?v=1.69';
+import { reader } from './reader.js?v=1.69';
+import { pdfview } from './pdfview.js?v=1.69';
+import { ttsSupported, isNativeApp } from './tts.js?v=1.69';
+import { roleLabel, MALE_POOL, FEMALE_POOL, FEMALE_DIALECT_POOL } from './roles.js?v=1.69';
+import { baseOf, pitchOf, slotOf, PITCH_STEPS } from './rolebook.js?v=1.69';
 
 const $ = id => document.getElementById(id);
 /** 角色音色池的显示名（原生音色目录不可用时兜底：7 个普通话 + 4 个方言/台湾/粤语） */

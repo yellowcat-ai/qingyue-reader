@@ -77,6 +77,13 @@ export class Speaker {
         this.emit();
         if (wasPlaying) this.hooks.onError('耳机已断开，朗读已暂停');
       };
+      // 音频焦点被其他媒体应用永久抢占（不是耳机问题）：原生已暂停队列
+      window.__ttsFocusLoss = () => {
+        const wasPlaying = this.playing && !this.paused;
+        if (this.playing) this.paused = true;
+        this.emit();
+        if (wasPlaying) this.hooks.onError('其他应用正在播放声音，朗读已暂停');
+      };
       // 原生定时关闭到点
       window.__ttsTimerEnd = () => {
         this.playing = false;

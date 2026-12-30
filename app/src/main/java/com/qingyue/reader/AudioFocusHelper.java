@@ -19,12 +19,14 @@ import android.util.Log;
  * 于是队列僵死当前句，只能等 120 秒看门狗重读。用户感知就是「来个通知听书就断了」。
  *
  * 现在主动进入焦点契约：
- *   LOSS_TRANSIENT / LOSS_TRANSIENT_CAN_DUCK → 暂停当前播放器，等提示音结束
+ *   LOSS_TRANSIENT                             → 暂停当前播放器，等提示音结束
+ *   CAN_DUCK（通知提示音）                     → **不暂停**，交给系统自动压低/恢复音量，朗读继续
  *   GAIN                                       → 从暂停处原地续播，不重建队列、不重念整句
  *   LOSS（永久）                               → 上层暂停，保留队列与位置
  *
- * 注意：CAN_DUCK 也按「暂停」处理。听书不是背景音乐，音量被压低再接回来
- * 会有明显的音量突变，用户更容易误判为「断了」。
+ * v1.59.3：原来 CAN_DUCK 也按暂停处理，通知提示音一来就「停一下再续」，
+ * 频繁通知时听感就是反复被打断；且 pause 是 post 到主线程执行的，
+ * 提示音很短时暂停任务可能晚于 GAIN 的续播执行，把播放器按死。
  */
 public class AudioFocusHelper {
 
@@ -73,8 +75,7 @@ public class AudioFocusHelper {
                         });
                         break;
                     case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
-                    case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
-                        // 通知提示音、通话、其他 App 短时播放：先让路，等 GAIN 再续
+                        // 通话、语音助手等真正的短时打断：先让路，等 GAIN 再续
                         if (pausedByFocus) return;
                         pausedByFocus = true;
                         main.post(new Runnable() {
@@ -84,6 +85,9 @@ public class AudioFocusHelper {
                                 try { l.onFocusPause(); } catch (Throwable t) { Log.w(TAG, "pause: " + t); }
                             }
                         });
+                        break;
+                    case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                        // 通知提示音只要求压低音量：不暂停，系统会自己压低并在结束后恢复
                         break;
                     case AudioManager.AUDIOFOCUS_LOSS:
                         // 永久丢失：通常另一个媒体应用开始播放，暂停并保留位置
@@ -123,8 +127,8 @@ public class AudioFocusHelper {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                         .setAudioAttributes(attrs)
-                        // 让系统在 CAN_DUCK 时等我们自行暂停，而不是自动压低音量
-                        .setWillPauseWhenDucked(true)
+                        // CAN_DUCK 由系统自动压低/恢复音量，不转换成暂停；通知提示音不再打断朗读
+                        .setWillPauseWhenDucked(false)
                         .setOnAudioFocusChangeListener(changeListener, main)
                         .build();
                 ok = am.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;

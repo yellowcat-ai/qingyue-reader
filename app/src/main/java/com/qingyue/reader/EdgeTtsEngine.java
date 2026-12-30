@@ -878,6 +878,9 @@ public class EdgeTtsEngine {
     public void pauseCurrent() {
         muted = true;
         main.post(() -> {
+            // 提示音很短时，这个暂停任务可能晚于焦点恢复执行：此时 muted 已被 resume 清掉，
+            // 再 pause 一次就会把刚恢复的播放按死，队列卡在当前句（v1.59.3）
+            if (!muted) return;
             try {
                 MediaPlayer p = player;
                 if (p != null && p.isPlaying()) {

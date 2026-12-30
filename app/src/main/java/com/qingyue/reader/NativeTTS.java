@@ -275,7 +275,9 @@ public class NativeTTS {
                     // 打断发生在合成/准备阶段，当前没有可续播的播放器：重起该单元
                     int at = qFocusResumeAt >= 0 ? qFocusResumeAt : qIndex;
                     qFocusResumeAt = -1;
-                    if (!queue.isEmpty()) playAt(Math.max(0, Math.min(at, queue.size() - 1)));
+                    // 单元刚播完、被打断卡在章末：该进下一章，而不是把本章最后一句重念（v1.59.3）
+                    if (at >= queue.size()) advanceChapter();
+                    else if (!queue.isEmpty()) playAt(Math.max(0, at));
                 } else {
                     qFocusResumeAt = -1;
                 }
@@ -295,7 +297,7 @@ public class NativeTTS {
                 stopPlaybackInternal();
                 saveQueuePos(true);
                 notifyProgress(true);
-                evalJs("window.__ttsNoisyPause&&window.__ttsNoisyPause()");
+                evalJs("window.__ttsFocusLoss&&window.__ttsFocusLoss()");
             });
         }
     };

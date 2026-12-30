@@ -445,6 +445,8 @@ public class BaiduTtsEngine {
     public void pauseCurrent() {
         muted = true;
         main.post(() -> {
+            // 同 Edge：暂停任务可能晚于焦点恢复执行，muted 已清掉就不能再 pause（v1.59.3）
+            if (!muted) return;
             try {
                 MediaPlayer p = player;
                 if (p != null && p.isPlaying()) p.pause();
