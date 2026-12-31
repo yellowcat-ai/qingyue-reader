@@ -1215,6 +1215,8 @@ public class NativeTTS {
     private static final int UNIT_MAX_SENT = 5;       // 一个单元最多几句
     private static final int UNIT_MAX_CHARS = 120;    // 单次合成上限，避免长段合成过慢
     private static final int PREFETCH_DEPTH = 4;      // 提前合成的单元数（v1.35 由 3 提到 4）
+    private static final int CROSS_PREFETCH_AT = 6;   // 本章剩余单元少于这个数就提前预取下一章（v1.59.4）
+    private static final int CROSS_PREFETCH_UNITS = 2; // 跨章预取几个单元：首段给接棒，第二段兜底
 
     /** 短句合并开关（关闭即退回一句一合成，v1.29 行为） */
     private volatile boolean joinShort = true;
@@ -1335,11 +1337,23 @@ public class NativeTTS {
         // 当前单元走哪条合成路径：系统 TTS 自带焦点管理，不能被上面的焦点逻辑接管
         qCurEngine = vid != null && vid.startsWith("edge:") ? "edge"
                 : (vid != null && vid.startsWith("baidu:") ? "baidu" : "sys");
-        // 下一个单元也一并交给原生层提前 prepare，播完直接接棒（跨章不接，跨章要整段换队列）
-        final int nextEnd = end < queue.size() ? Math.min(unitEnd(end), queue.size()) : end;
-        String nt = nextEnd > end ? unitTextIn(queue, end, nextEnd) : null;
-        // 下一单元换了角色就不能接棒：Edge 的接棒机制会把同一音色的音频续上，串音很明显
-        if (nt != null && (forced != null || !normVoice(voiceAtIn(qVoice, end)).equals(normVoice(vid)))) nt = null;
+        // 下一单元也一并交给原生层提前 prepare，播完直接接棒
+        String nt = null;
+        if (end < queue.size()) {
+            // 本章内下一单元：换了角色就不能接棒，Edge 的接棒会把同一音色的音频续上，串音很明显
+            final int nextEnd = Math.min(unitEnd(end), queue.size());
+            nt = unitTextIn(queue, end, nextEnd);
+            if (forced != null || !normVoice(voiceAtIn(qVoice, end)).equals(normVoice(vid))) nt = null;
+        } else if (forced == null && !qPending.isEmpty()) {
+            // 本章最后一个单元：下一章首单元音色一致时也交给引擎接棒，
+            // 切章时直接 startPrepared，不再新建播放器（v1.59.4 修「切章断一下」）
+            Seg nx = qPending.get(0);
+            if (nx != null && !nx.s.isEmpty() && normVoice(voiceAtIn(nx.v, 0)).equals(normVoice(vid))) {
+                final int e0 = Math.min(unitEndIn(nx.s, nx.v, 0), nx.s.size());
+                final String t0 = unitTextIn(nx.s, 0, e0);
+                if (!t0.isEmpty()) nt = t0;
+            }
+        }
         final String nextText = nt;
         qIndex = i;
         saveQueuePos(false);          // 后台/被杀也留个位置（有节流，不会频繁写盘）
@@ -1427,18 +1441,31 @@ public class NativeTTS {
             k = e;
             n++;
         }
-        // 跨到下一章的前几个单元，章末切换时就不会再等合成
-        if (n < PREFETCH_DEPTH && !qPending.isEmpty()) {
+        // 跨到下一章：本章剩不到 CROSS_PREFETCH_AT 个单元就提前把下一章头两段合成好。
+        // 原来要等剩 4 个单元以内才预取，末句很短时下一章首段还没合成完就切章，会空 1~3 秒；
+        // 提前预取后，章末的跨章接棒也能直接命中缓存（v1.59.4）。
+        if (!qPending.isEmpty() && (k >= queue.size() || unitsLeft(k) < CROSS_PREFETCH_AT)) {
             Seg nx = qPending.get(0);
-            int j = Math.max(0, k - queue.size());
+            int j = 0;
             int m = 0;
-            while (m < PREFETCH_DEPTH - n && j < nx.s.size()) {
+            while (m < CROSS_PREFETCH_UNITS && j < nx.s.size()) {
                 int e = Math.min(unitEndIn(nx.s, nx.v, j), nx.s.size());
                 prefetchUnit(unitTextIn(nx.s, j, e), resolveVoice(voiceAtIn(nx.v, j), defVid));
                 j = e;
                 m++;
             }
         }
+    }
+
+    /** 从 from 起本章还有几个朗读单元（最多数 CROSS_PREFETCH_AT 个，够判断提前量即可） */
+    private int unitsLeft(final int from) {
+        int c = 0;
+        int p = from;
+        while (p < queue.size() && c < CROSS_PREFETCH_AT) {
+            p = Math.min(unitEnd(p), queue.size());
+            c++;
+        }
+        return c;
     }
 
     /** 空音色 = 跟随全局（旁白），解析成具体 id */
